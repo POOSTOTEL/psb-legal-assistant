@@ -1,8 +1,6 @@
-"""Гибридный поиск: BM25 (всегда) + эмбеддинги bge-m3 (если доступен API).
+"""Гибридный поиск: BM25 плюс эмбеддинги, результаты склеиваются через RRF.
 
-Результаты двух поисков объединяются через Reciprocal Rank Fusion. Если
-эмбеддер недоступен или вернул ошибку, поиск продолжает работать на BM25 —
-это же позволяет разрабатывать и тестировать решение без доступа к моделям.
+Если эмбеддер недоступен, остается один BM25.
 """
 
 from __future__ import annotations
@@ -20,115 +18,113 @@ from la_kb import Chunk, Document
 from la_text import tokenize
 
 RRF_K = 60
+EMBED_TEXT_CHARS = 2500
 
 
 class BM25:
-    def __init__(self, corpus: list[list[str]], k1: float = 1.4, b: float = 0.6) -> None:
-        self.k1, self.b = k1, b
+    def __init__(self, corpus: list[list[str]], k1: float = 1.4, b: float = 0.6):
+        self.k1 = k1
+        self.b = b
         self.n = len(corpus)
         self.lengths = np.array([len(doc) for doc in corpus], dtype=np.float32)
-        self.avg = float(self.lengths.mean()) if self.n else 1.0
-        self.postings: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self.avg_len = float(self.lengths.mean()) if self.n else 1.0
+        self.postings = defaultdict(list)
         for index, doc in enumerate(corpus):
             for term, freq in Counter(doc).items():
                 self.postings[term].append((index, freq))
-        self.idf = {
-            term: math.log(1.0 + (self.n - len(posting) + 0.5) / (len(posting) + 0.5))
-            for term, posting in self.postings.items()
-        }
+        self.idf = {}
+        for term, posting in self.postings.items():
+            df = len(posting)
+            self.idf[term] = math.log(1 + (self.n - df + 0.5) / (df + 0.5))
 
     def scores(self, query: list[str]) -> np.ndarray:
         result = np.zeros(self.n, dtype=np.float32)
         for term in set(query):
-            posting = self.postings.get(term)
-            if not posting:
+            if term not in self.postings:
                 continue
             idf = self.idf[term]
-            for index, freq in posting:
-                norm = self.k1 * (1.0 - self.b + self.b * self.lengths[index] / self.avg)
-                result[index] += idf * freq * (self.k1 + 1.0) / (freq + norm)
+            for index, freq in self.postings[term]:
+                norm = self.k1 * (1 - self.b + self.b * self.lengths[index] / self.avg_len)
+                result[index] += idf * freq * (self.k1 + 1) / (freq + norm)
         return result
 
 
+def normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return matrix / norms
+
+
 class HybridIndex:
-    def __init__(self, documents: list[Document], chunks: list[Chunk]) -> None:
+    def __init__(self, documents: list[Document], chunks: list[Chunk]):
         self.docs = {doc.id: doc for doc in documents}
         self.chunks = chunks
-        self.texts = [self.chunk_text(chunk) for chunk in chunks]
-        self.bm25 = BM25([tokenize(self._index_text(c, t)) for c, t in zip(chunks, self.texts)])
-        self.vectors: np.ndarray | None = None
+        self.texts = [self.docs[c.doc_id].safe_text(c.start, c.end) for c in chunks]
+        self.bm25 = BM25([tokenize(self.index_text(i)) for i in range(len(chunks))])
+        self.vectors = None
 
-    # ----------------------------------------------------------------- тексты
+    def index_text(self, i: int) -> str:
+        doc = self.docs[self.chunks[i].doc_id]
+        # название дважды, чтобы по номеру договора или контрагенту находились все его фрагменты
+        return f"{doc.title} {doc.title} {doc.category} {doc.source_line} {self.texts[i]}"
 
-    def chunk_text(self, chunk: Chunk) -> str:
-        return self.docs[chunk.doc_id].safe_text(chunk.start, chunk.end)
+    def embedding_text(self, i: int) -> str:
+        doc = self.docs[self.chunks[i].doc_id]
+        return f"{doc.title}\n{self.texts[i]}"[:EMBED_TEXT_CHARS]
 
-    def _index_text(self, chunk: Chunk, text: str) -> str:
-        doc = self.docs[chunk.doc_id]
-        # Название документа повторяется: «Альфа-Трейд», «А-08/2024» должны
-        # находить все фрагменты нужного договора.
-        return f"{doc.title} {doc.title} {doc.category} {doc.source_line} {text}"
-
-    def embedding_text(self, index: int) -> str:
-        doc = self.docs[self.chunks[index].doc_id]
-        return f"{doc.title}\n{self.texts[index]}"[:2500]
-
-    # ------------------------------------------------------------- эмбеддинги
-
-    def build_embeddings(self, client, model: str) -> bool:
-        """Считает эмбеддинги фрагментов; при повторном запуске берёт из кеша."""
+    def build_embeddings(self, client, model: str, api_base: str = "") -> bool:
         inputs = [self.embedding_text(i) for i in range(len(self.chunks))]
-        digest = hashlib.sha1(("\n\x00".join(inputs) + model).encode("utf-8")).hexdigest()[:16]
-        cache_paths = [
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), f"la_index_{digest}.npy"),
-            os.path.join(tempfile.gettempdir(), f"la_index_{digest}.npy"),
-        ]
-        for path in cache_paths:
-            if os.path.isfile(path):
-                try:
-                    vectors = np.load(path)
-                    if vectors.shape[0] == len(inputs):
-                        self.vectors = vectors
-                        print(f"[search] эмбеддинги загружены из кеша ({path})", file=sys.stderr)
-                        return True
-                except (OSError, ValueError):
-                    pass
+        # адрес API в ключе нужен, чтобы векторы заглушки не подхватились настоящим эмбеддером
+        key = "\n\x00".join(inputs) + model + api_base
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+        name = f"la_index_{digest}.npy"
+        # готовый индекс можно положить рядом с модулями, иначе кешируем в temp
+        here = os.path.dirname(os.path.abspath(__file__))
+        tmp_path = os.path.join(tempfile.gettempdir(), name)
+        for path in (os.path.join(here, name), tmp_path):
+            if not os.path.isfile(path):
+                continue
+            try:
+                vectors = np.load(path)
+            except (OSError, ValueError):
+                continue
+            if vectors.shape[0] == len(inputs):
+                self.vectors = vectors
+                print(f"[search] эмбеддинги взяты из {path}", file=sys.stderr)
+                return True
+
         try:
             vectors = np.asarray(client.embed(inputs), dtype=np.float32)
-        except Exception as exc:  # noqa: BLE001 — поиск обязан пережить любую ошибку API
-            print(f"[search] эмбеддинги недоступны ({exc}); работаем на BM25", file=sys.stderr)
+        except Exception as exc:
+            print(f"[search] эмбеддинги недоступны ({exc}), остается BM25", file=sys.stderr)
             return False
-        self.vectors = _normalize(vectors)
+        self.vectors = normalize_rows(vectors)
         try:
-            np.save(cache_paths[-1], self.vectors)
+            np.save(tmp_path, self.vectors)
         except OSError:
             pass
         return True
 
-    # ------------------------------------------------------------------ поиск
-
     def search(self, query: str, top: int, client=None) -> list[int]:
-        """Возвращает индексы фрагментов, упорядоченные по убыванию релевантности."""
-        bm25_scores = self.bm25.scores(tokenize(query))
-        bm25_rank = [int(i) for i in np.argsort(-bm25_scores)[: top * 2] if bm25_scores[i] > 0]
-        rankings = [bm25_rank]
+        scores = self.bm25.scores(tokenize(query))
+        rankings = [[int(i) for i in np.argsort(-scores)[:top * 2] if scores[i] > 0]]
 
         if self.vectors is not None and client is not None:
             try:
-                q = _normalize(np.asarray(client.embed([query[:2500]]), dtype=np.float32))[0]
-                sims = self.vectors @ q
-                rankings.append([int(i) for i in np.argsort(-sims)[: top * 2]])
-            except Exception as exc:  # noqa: BLE001
-                print(f"[search] эмбеддинг запроса не получен ({exc})", file=sys.stderr)
+                q = np.asarray(client.embed([query[:EMBED_TEXT_CHARS]]), dtype=np.float32)
+            except Exception as exc:
+                print(f"[search] не получили эмбеддинг запроса ({exc})", file=sys.stderr)
+                q = None
+            if q is not None and q.shape[1] != self.vectors.shape[1]:
+                print("[search] размерность индекса не совпадает с эмбеддером, отключаю векторы",
+                      file=sys.stderr)
+                self.vectors = None
+            elif q is not None:
+                sims = self.vectors @ normalize_rows(q)[0]
+                rankings.append([int(i) for i in np.argsort(-sims)[:top * 2]])
 
-        fused: dict[int, float] = defaultdict(float)
+        fused = defaultdict(float)
         for ranking in rankings:
             for position, index in enumerate(ranking):
-                fused[index] += 1.0 / (RRF_K + position + 1)
+                fused[index] += 1 / (RRF_K + position + 1)
         return sorted(fused, key=lambda i: (-fused[i], i))[:top]
-
-
-def _normalize(matrix: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return matrix / norms

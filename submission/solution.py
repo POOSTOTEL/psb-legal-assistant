@@ -1,13 +1,4 @@
-"""Точка входа сабмита ПСБ (Hack&Change 2026).
-
-Читает DATA_DIR/questions.csv и DATA_DIR/knowledge-base.zip, отвечает на каждый
-вопрос независимо и пишет submission.csv (id,answer) в рабочий каталог.
-
-Вся логика лежит в корневых модулях la_*.py — платформа переносит в окружение
-только корневые .py-файлы и requirements.txt.
-"""
-
-from __future__ import annotations
+"""Точка входа сабмита: читает questions.csv и базу знаний, пишет submission.csv."""
 
 import csv
 import sys
@@ -16,69 +7,74 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from la_config import env, load_settings
+from la_llm import ApiClient
 from la_pipeline import Assistant, one_line, parse_dialog
 from la_prompts import FALLBACK_ANSWER
 
 KB_NAMES = ("knowledge-base.zip", "kb.zip", "knowledge_base.zip")
+HARD_STOP_SEC = 60
 
 
-def find_file(*names: str) -> Path:
+def find_file(*names):
     data_dir = Path(env("DATA_DIR", "data"))
     here = Path(__file__).resolve().parent
-    for root in (data_dir, here / data_dir, here.parent / data_dir, Path.cwd()):
+    # here.parent нужен для локального запуска из корня репозитория
+    for root in (data_dir, here / data_dir, here.parent / data_dir):
         for name in names:
-            path = root / name
-            if path.is_file():
-                return path
-    raise FileNotFoundError(f"Не найден ни один из файлов: {', '.join(names)}")
+            if (root / name).is_file():
+                return root / name
+    raise FileNotFoundError(f"не найден файл: {', '.join(names)}")
 
 
-def load_questions(path: Path) -> list[tuple[str, str]]:
-    with path.open(encoding="utf-8-sig", newline="") as f:
+def load_questions(path):
+    with open(path, encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
-        if not reader.fieldnames or not {"id", "question"}.issubset(reader.fieldnames):
-            raise ValueError("В questions.csv нужны колонки id и question")
-        rows = [(str(r["id"]).strip(), str(r["question"] or "").strip()) for r in reader]
-    rows = [(qid, q) for qid, q in rows if qid]
+        if not reader.fieldnames or not {"id", "question"} <= set(reader.fieldnames):
+            raise ValueError("в questions.csv нужны колонки id и question")
+        rows = [(row["id"].strip(), (row["question"] or "").strip()) for row in reader]
+    rows = [(qid, question) for qid, question in rows if qid]
     if not rows:
-        raise ValueError("В questions.csv нет вопросов")
+        raise ValueError("в questions.csv нет вопросов")
     return rows
 
 
-def write_submission(questions: list[tuple[str, str]], answers: list[str]) -> None:
+def write_submission(questions, answers):
     with open("submission.csv", "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, quoting=csv.QUOTE_ALL, lineterminator="\n")
         writer.writerow(["id", "answer"])
         seen = set()
         for (qid, _), answer in zip(questions, answers):
-            if qid in seen:            # ID в выходном файле не должны повторяться
+            if qid in seen:
                 continue
             seen.add(qid)
             writer.writerow([qid, one_line(answer) or FALLBACK_ANSWER])
 
 
-def main() -> None:
+def main():
     started = time.time()
     settings = load_settings()
     if not settings.llm_available:
-        raise SystemExit("Нужны LLM_BASE_URL и LLM_API_KEY (или OPENAI_BASE_URL / OPENAI_API_KEY)")
+        sys.exit("нужны LLM_BASE_URL и LLM_API_KEY")
 
     questions = load_questions(find_file("questions.csv"))
-    assistant = Assistant(find_file(*KB_NAMES), settings)
     answers = [FALLBACK_ANSWER] * len(questions)
-    # Файл с заглушками создаётся сразу: даже при аварии на платформе будет валидный CSV.
+    # сразу пишем файл с заглушками: если прогон упадет или зависнет, останется валидный csv
     write_submission(questions, answers)
-    print(f"Вопросов: {len(questions)}; потоков: {settings.max_workers}", flush=True)
 
+    # после deadline новые вопросы не берем, а клиент еще минуту дорабатывает начатые
     deadline = started + settings.time_budget_sec
+    client = ApiClient(settings)
+    client.deadline = deadline + HARD_STOP_SEC
+    assistant = Assistant(find_file(*KB_NAMES), settings, client)
+    print(f"вопросов: {len(questions)}, потоков: {settings.max_workers}", flush=True)
 
-    def work(position: int, question: str) -> tuple[int, str]:
+    def work(position, question):
         if time.time() > deadline:
             return position, FALLBACK_ANSWER
         try:
             return position, assistant.answer(parse_dialog(question)).answer
-        except Exception as exc:  # noqa: BLE001 — один вопрос не должен ронять весь прогон
-            print(f"Ошибка вопроса {position}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        except Exception as exc:
+            print(f"вопрос {position}: {type(exc).__name__}: {exc}", file=sys.stderr)
             return position, FALLBACK_ANSWER
 
     with ThreadPoolExecutor(max_workers=settings.max_workers) as pool:
@@ -87,11 +83,10 @@ def main() -> None:
             position, answer = future.result()
             answers[position] = answer
             if done % 10 == 0 or done == len(questions):
-                write_submission(questions, answers)      # промежуточное сохранение
-                print(f"Обработано {done}/{len(questions)} за {time.time() - started:.0f} с", flush=True)
+                write_submission(questions, answers)
+                print(f"обработано {done}/{len(questions)}, {time.time() - started:.0f} с", flush=True)
 
-    write_submission(questions, answers)
-    print(f"Создан submission.csv: {len(questions)} ответов", flush=True)
+    print(f"submission.csv готов: {len(questions)} ответов", flush=True)
 
 
 if __name__ == "__main__":

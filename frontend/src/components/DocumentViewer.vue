@@ -30,7 +30,8 @@ watch(
         loading.value = true
         cache.set(focus.docId, await api.document(focus.docId))
       }
-      if (props.focus?.docId !== focus.docId) return // пока грузили, открыли другой документ
+      // пока грузили, могли открыть другой документ
+      if (props.focus?.docId !== focus.docId) return
       doc.value = cache.get(focus.docId)!
       await nextTick()
       const target = body.value?.querySelector('mark.evidence')
@@ -45,7 +46,6 @@ watch(
   { immediate: true },
 )
 
-/** Режет текст на куски: обычный, подтверждающий ответ, исключённая инструкция для ИИ. */
 const segments = computed<Segment[]>(() => {
   if (!doc.value) return []
   const text = doc.value.text
@@ -75,14 +75,14 @@ const evidenceCount = computed(() => segments.value.filter((s) => s.kind === 'ev
   <section class="panel">
     <div v-if="!focus" class="placeholder">
       <h2>Просмотр документа</h2>
-      <p>Выберите документ в базе знаний или нажмите на источник под ответом — подтверждающий фрагмент будет подсвечен.</p>
+      <p>Выберите документ в базе знаний или нажмите на источник под ответом.</p>
     </div>
 
     <template v-else>
       <header>
         <div class="heading">
-          <h2>{{ doc?.title ?? 'Загрузка…' }}</h2>
-          <button class="close" aria-label="Закрыть документ" @click="$emit('close')">✕</button>
+          <h2>{{ doc?.title ?? 'Загрузка...' }}</h2>
+          <button class="close" aria-label="Закрыть документ" @click="$emit('close')">&times;</button>
         </div>
         <div v-if="doc" class="meta">
           <span class="badge neutral">{{ doc.category }}</span>

@@ -6,13 +6,13 @@ const props = defineProps<{ messages: ChatMessage[]; loading: boolean; error: st
 const emit = defineEmits<{ send: [text: string]; reset: []; open: [focus: DocumentFocus] }>()
 
 const examples = [
-  'Какая арендная плата по договору с ООО «Северный Склад» и до какого числа её нужно вносить?',
+  'Какая арендная плата по договору с ООО "Северный Склад" и до какого числа её нужно вносить?',
   'Договор на 12 млн рублей заключали в августе 2024 года. Нужно ли было одобрение генерального директора?',
   'Какой максимальный срок испытания можно установить главному бухгалтеру?',
   'Какой размер пособия по беременности и родам?',
 ]
 
-const draft = ref('')
+const draft = defineModel<string>('draft', { default: '' })
 const scroller = ref<HTMLElement | null>(null)
 
 watch(
@@ -42,7 +42,7 @@ function open(source: Source) {
 }
 
 function sourceLabel(source: Source) {
-  return source.label ? `${source.title} · ${source.label}` : source.title
+  return source.label ? `${source.title}, ${source.label}` : source.title
 }
 </script>
 
@@ -51,10 +51,6 @@ function sourceLabel(source: Source) {
     <div ref="scroller" class="messages">
       <div v-if="!messages.length" class="welcome">
         <h2>Задайте вопрос по документам</h2>
-        <p>
-          Ассистент отвечает только на основании базы знаний, указывает документ и пункт и прямо
-          сообщает, если сведений недостаточно.
-        </p>
         <button v-for="example in examples" :key="example" class="example" @click="emit('send', example)">
           {{ example }}
         </button>
@@ -64,6 +60,7 @@ function sourceLabel(source: Source) {
         <div class="bubble">
           <span v-if="message.status === 'no_llm'" class="badge warn">модель не подключена</span>
           <span v-if="message.status === 'error'" class="badge danger">техническая ошибка</span>
+          <span v-if="message.status === 'unverified'" class="badge warn">ответ не прошёл проверку</span>
           <p>{{ message.content }}</p>
 
           <div v-if="message.sources?.length" class="sources">
@@ -88,7 +85,7 @@ function sourceLabel(source: Source) {
       </article>
 
       <article v-if="loading" class="message assistant">
-        <div class="bubble typing">Ищу положения в базе знаний…</div>
+        <div class="bubble typing">Ищу положения в базе знаний...</div>
       </article>
     </div>
 
@@ -140,11 +137,6 @@ function sourceLabel(source: Source) {
 
 .welcome h2 {
   margin: 0 0 6px;
-}
-
-.welcome p {
-  color: var(--muted);
-  margin: 0 0 14px;
 }
 
 .example {

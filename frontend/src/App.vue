@@ -11,12 +11,13 @@ const documents = ref<DocumentInfo[]>([])
 const messages = ref<ChatMessage[]>([])
 const loading = ref(false)
 const error = ref('')
+const draft = ref('')
 const focus = ref<DocumentFocus | null>(null)
 
 onMounted(async () => {
   try {
     ;[health.value, documents.value] = await Promise.all([api.health(), api.documents()])
-  } catch (e) {
+  } catch {
     error.value = 'Сервер недоступен. Проверьте, что бэкенд запущен на порту 8000.'
   }
 })
@@ -36,12 +37,13 @@ async function send(text: string) {
       sources: response.sources,
       seconds: (performance.now() - started) / 1000,
     })
-    // Сразу показываем первый подтверждающий документ.
     const first = response.sources.find((s) => s.cited) ?? response.sources[0]
     if (first) focus.value = { docId: first.doc_id, spans: first.spans }
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Не удалось получить ответ'
-    messages.value.pop() // вопрос не отправлен — возвращаем его пользователю
+    messages.value.pop()
+    // вопрос не ушел, возвращаем его в поле ввода
+    if (!draft.value) draft.value = text
   } finally {
     loading.value = false
   }
@@ -58,11 +60,8 @@ function reset() {
   <div class="layout">
     <header class="topbar">
       <div class="brand">
-        <span class="logo">§</span>
-        <div>
-          <strong>Юридический ассистент</strong>
-          <small>Ответы только по базе знаний, со ссылками на положения</small>
-        </div>
+        <span class="logo">ЮА</span>
+        <strong>Юридический ассистент</strong>
       </div>
       <div class="status" v-if="health">
         <span class="badge neutral">Документов: {{ health.documents }}</span>
@@ -83,7 +82,7 @@ function reset() {
         @open="(id) => (focus = { docId: id, spans: [] })"
       />
       <ChatPanel
-        class="col-chat"
+        v-model:draft="draft"
         :messages="messages"
         :loading="loading"
         :error="error"
@@ -91,7 +90,7 @@ function reset() {
         @reset="reset"
         @open="(f) => (focus = f)"
       />
-      <DocumentViewer class="col-viewer" :focus="focus" @close="focus = null" />
+      <DocumentViewer :focus="focus" @close="focus = null" />
     </main>
   </div>
 </template>
@@ -119,11 +118,6 @@ function reset() {
   gap: 12px;
 }
 
-.brand small {
-  display: block;
-  color: var(--muted);
-}
-
 .logo {
   display: grid;
   place-items: center;
@@ -132,7 +126,7 @@ function reset() {
   border-radius: 10px;
   background: var(--accent);
   color: #fff;
-  font-size: 22px;
+  font-size: 15px;
   font-weight: 700;
 }
 

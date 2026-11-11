@@ -1,12 +1,3 @@
-"""Нормализация и токенизация русского текста без внешних библиотек.
-
-На платформе нет морфологических пакетов (pymorphy и т.п.), поэтому используется
-лёгкий стеммер: отрезаем типовые окончания. Этого достаточно, чтобы «арендная»
-и «арендной», «складу» и «склада» попадали в один токен.
-"""
-
-from __future__ import annotations
-
 import re
 import unicodedata
 
@@ -22,8 +13,7 @@ STOPWORDS = frozenset("""
 пользователь ассистент
 """.split())
 
-# Окончания отсортированы от длинных к коротким: срезается первое подходящее.
-_ENDINGS = sorted({
+ENDINGS = sorted({
     "иями", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "ыми",
     "ется", "ются", "ится", "ятся", "ешь", "ишь", "ете", "ите",
     "ах", "ях", "ов", "ев", "ей", "ой", "ый", "ий", "ая", "яя", "ое", "ее",
@@ -32,25 +22,27 @@ _ENDINGS = sorted({
     "а", "я", "ы", "и", "у", "ю", "е", "о", "ь",
 }, key=len, reverse=True)
 
-_MIN_STEM = 4
+MIN_STEM = 4
+MAX_STEM = 6
 
 
 def normalize(text: str) -> str:
-    """NFC (в именах файлов базы «й» записана как «и» + бреве), нижний регистр, ё→е."""
+    # NFC нужен из-за имен файлов в архиве: там "й" записана двумя символами
     return unicodedata.normalize("NFC", text).lower().replace("ё", "е")
 
 
 def stem(token: str) -> str:
-    if token.isdigit() or len(token) <= _MIN_STEM:
+    """Грубый стеммер: срезаем окончание и оставляем первые 6 букв."""
+    if token.isdigit() or len(token) <= MIN_STEM:
         return token
-    for ending in _ENDINGS:
-        if token.endswith(ending) and len(token) - len(ending) >= _MIN_STEM:
-            return token[: -len(ending)]
-    return token
+    for ending in ENDINGS:
+        if token.endswith(ending) and len(token) - len(ending) >= MIN_STEM:
+            token = token[:-len(ending)]
+            break
+    return token[:MAX_STEM]
 
 
 def tokenize(text: str) -> list[str]:
-    """Токены для полнотекстового поиска: числа сохраняются, стоп-слова убираются."""
     tokens = []
     for token in TOKEN_RE.findall(normalize(text)):
         if token in STOPWORDS:

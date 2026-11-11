@@ -1,38 +1,31 @@
-"""Локальная заглушка API платформы — чтобы проверять solution.py без доступа к моделям.
+"""Заглушка API моделей, чтобы гонять solution.py без ключей.
 
-Отдаёт /chat/completions, /embeddings и /rerank в формате OpenAI-совместимого
-прокси. Ответы бессмысленные: заглушка проверяет только «сантехнику» — формат
-запросов, повторы, сборку submission.csv, укладывание в лимит времени.
+Ответы бессмысленные, проверяется только формат запросов и сборка submission.csv.
 
-Запуск (из корня проекта):
-    .venv\\Scripts\\python -m uvicorn mock_llm:app --app-dir scripts --port 8001
-Затем в другом терминале:
-    $env:LLM_BASE_URL="http://127.0.0.1:8001"; $env:LLM_API_KEY="test"
-    .venv\\Scripts\\python submission\\solution.py
+    python -m uvicorn mock_llm:app --app-dir scripts --port 8001
+
+и в другом терминале LLM_BASE_URL=http://127.0.0.1:8001, LLM_API_KEY=test.
 """
-
-from __future__ import annotations
 
 import hashlib
 import random
 
 from fastapi import FastAPI, Request
 
-app = FastAPI(title="Mock LLM proxy")
+app = FastAPI()
 
 
 @app.post("/chat/completions")
-async def chat(request: Request) -> dict:
+async def chat(request: Request):
     body = await request.json()
     prompt = body["messages"][-1]["content"]
     question = prompt.split("<вопрос>")[-1].split("</вопрос>")[0].strip()
-    answer = (f"[заглушка] Вопрос получен: «{question[:80]}». "
-              "Настоящий ответ появится после подключения модели.\nФРАГМЕНТЫ: 1")
+    answer = f"[заглушка] {question[:80]}\nФРАГМЕНТЫ: 1"
     return {"choices": [{"message": {"role": "assistant", "content": answer}}]}
 
 
 @app.post("/embeddings")
-async def embeddings(request: Request) -> dict:
+async def embeddings(request: Request):
     body = await request.json()
     data = []
     for index, text in enumerate(body["input"]):
@@ -43,7 +36,7 @@ async def embeddings(request: Request) -> dict:
 
 
 @app.post("/rerank")
-async def rerank(request: Request) -> dict:
+async def rerank(request: Request):
     body = await request.json()
     top_n = min(body.get("top_n", 5), len(body["documents"]))
-    return {"results": [{"index": i, "relevance_score": 1.0 - i * 0.01} for i in range(top_n)]}
+    return {"results": [{"index": i, "relevance_score": 1 - i * 0.01} for i in range(top_n)]}

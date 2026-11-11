@@ -1,21 +1,9 @@
-# Запуск: docker compose up --build   →   http://localhost:8000
-# Значения берутся из файла .env рядом с compose.yaml (см. .env.example).
 services:
   app:
     build: .
     ports:
       - "${APP_PORT:-8000}:8000"
-    environment:
-      LLM_BASE_URL: "${LLM_BASE_URL:-}"
-      LLM_API_KEY: "${LLM_API_KEY:-}"
-      LLM_MODEL: "${LLM_MODEL:-}"
-      EMB_MODEL: "${EMB_MODEL:-}"
-      RERANKER_MODEL: "${RERANKER_MODEL:-}"
-      EMBEDDER_API_KEY: "${EMBEDDER_API_KEY:-}"
-      RERANKER_API_KEY: "${RERANKER_API_KEY:-}"
-      TEMPERATURE: "${TEMPERATURE:-0}"
-      MAX_TOKENS: "${MAX_TOKENS:-1024}"
-      LA_USE_EMBEDDINGS: "${LA_USE_EMBEDDINGS:-1}"
-      LA_USE_RERANKER: "${LA_USE_RERANKER:-1}"
-      LA_SELF_CHECK: "${LA_SELF_CHECK:-0}"
+    env_file:
+      - path: .env
+        required: false
     restart: unless-stopped

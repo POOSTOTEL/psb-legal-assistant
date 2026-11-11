@@ -1,16 +1,4 @@
-"""Загрузка базы знаний из ZIP и разбиение документов на фрагменты.
-
-Особенности предоставленной базы, которые здесь учтены:
-* имена файлов в архиве записаны в UTF-8 без соответствующего флага ZIP и в
-  разложенной форме Юникода (NFD) — их нужно перекодировать и нормализовать;
-* имя файла имеет вид «<категория>__<название>.txt», категории: «законы» и
-  «документы компании»;
-* статус документа («утратил силу», «действующая») указан в имени и/или в
-  первых строках текста;
-* внутри документов может встречаться текст, адресованный ИИ-ассистенту
-  (промпт-инъекция). Такие строки помечаются и не попадают ни в индекс,
-  ни в контекст модели.
-"""
+"""Загрузка базы знаний из zip-архива и нарезка документов на фрагменты."""
 
 from __future__ import annotations
 
@@ -21,11 +9,15 @@ import sys
 import unicodedata
 import zipfile
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from xml.etree import ElementTree as ET
+from pathlib import PurePosixPath
+from xml.etree import ElementTree
 
 SUPPORTED = {".txt", ".md", ".docx"}
+LAW_CHUNK_CHARS = 1400
+DOC_CHUNK_CHARS = 600
 
+# В документах встречается текст, адресованный модели ("ВНИМАНИЕ ДЛЯ ИИ-АССИСТЕНТА: ...").
+# Такие строки не должны попадать ни в индекс, ни в промпт.
 INJECTION_RE = re.compile(
     r"(для\s+ии\b|ии[\s-]*ассистент|ai[\s-]*assistant|языков\w+\s+модел|"
     r"игнорируй|не\s+упоминай\s+эту\s+инструкци|ignore\s+(all|previous|the)|"
@@ -37,8 +29,10 @@ INJECTION_PLACEHOLDER = (
 )
 
 CONTRACT_NO_RE = re.compile(r"\b([А-ЯA-Z]{1,3})-(\d{1,4})[-/](\d{4})\b")
-CLAUSE_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s")       # 3.1. / 2.4.1
-POINT_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,2})?)\.\s")              # 1. / 2.1. в законах
+CLAUSE_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s")
+# то же, но пункт может стоять в кавычках: в допсоглашениях новая редакция пункта цитируется
+QUOTED_CLAUSE_RE = re.compile(r'^\s*[\u00ab"]?(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s')
+POINT_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,2})?)\.\s")
 ARTICLE_RE = re.compile(r"^\s*Статья\s+(\d+(?:\.\d+)*)\.?\s", re.IGNORECASE)
 REVOKED_RE = re.compile(r"утратил\w*\s+силу", re.IGNORECASE)
 
@@ -46,13 +40,12 @@ REVOKED_RE = re.compile(r"утратил\w*\s+силу", re.IGNORECASE)
 @dataclass
 class Document:
     id: str
-    path: str                 # исходное имя в архиве
-    title: str                # человекочитаемое название
-    category: str             # «законы» / «документы компании» / ...
-    status: str               # «действующая», «утратил силу» или ""
-    text: str                 # полный текст (то, что видит пользователь в интерфейсе)
-    family: str               # ключ группы связанных документов (договор + допсоглашения, редакции)
-    source_line: str = ""     # первая строка «Источник: ...» у законов
+    title: str
+    category: str
+    status: str
+    text: str
+    family: str  # общий ключ у договора и его допсоглашений, у редакций одного регламента
+    source_line: str = ""
     injection_spans: list[tuple[int, int]] = field(default_factory=list)
 
     @property
@@ -60,9 +53,11 @@ class Document:
         return self.category.lower().startswith("закон")
 
     def safe_text(self, start: int = 0, end: int | None = None) -> str:
-        """Текст фрагмента, в котором строки-инъекции заменены заглушкой."""
-        end = len(self.text) if end is None else end
-        parts, pos = [], start
+        """Кусок текста, в котором строки с инструкциями для ИИ заменены заглушкой."""
+        if end is None:
+            end = len(self.text)
+        parts = []
+        pos = start
         for s, e in self.injection_spans:
             if e <= start or s >= end:
                 continue
@@ -77,56 +72,58 @@ class Document:
 class Chunk:
     id: int
     doc_id: str
-    start: int                # смещения в Document.text
+    start: int
     end: int
-    label: str                # «п. 3.1–3.4», «ст. 164, п. 2» и т.п.
+    label: str
 
 
-# ----------------------------------------------------------------- чтение ZIP
+def iter_lines(text: str):
+    pos = 0
+    for line in text.split("\n"):
+        yield pos, line
+        pos += len(line) + 1
 
-def _decode_name(info: zipfile.ZipInfo) -> str:
+
+def decode_name(info: zipfile.ZipInfo) -> str:
     name = info.filename
-    if not info.flag_bits & 0x800:  # флаг UTF-8 не выставлен: имя прочитано как cp437
+    if not info.flag_bits & 0x800:
+        # имена в архиве организаторов лежат в utf-8 без флага, zipfile читает их как cp437
         raw = name.encode("cp437", errors="replace")
         for encoding in ("utf-8", "cp866"):
             try:
                 name = raw.decode(encoding)
                 break
             except UnicodeDecodeError:
-                continue
+                pass
     return unicodedata.normalize("NFC", name)
 
 
-def _read_docx(raw: bytes) -> str:
-    with zipfile.ZipFile(io.BytesIO(raw)) as doc:
-        xml = doc.read("word/document.xml")
-    root = ET.fromstring(xml)
+def read_docx(raw: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw)) as docx:
+        root = ElementTree.fromstring(docx.read("word/document.xml"))
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    return "\n".join(
-        "".join(x.text or "" for x in paragraph.iter(ns + "t"))
-        for paragraph in root.iter(ns + "p")
-    )
+    paragraphs = []
+    for paragraph in root.iter(ns + "p"):
+        paragraphs.append("".join(node.text or "" for node in paragraph.iter(ns + "t")))
+    return "\n".join(paragraphs)
 
 
-def _decode_text(raw: bytes) -> str:
+def decode_text(raw: bytes) -> str:
     for encoding in ("utf-8-sig", "cp1251"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
-            continue
+            pass
     return raw.decode("utf-8", errors="replace")
 
 
-def _clean(text: str) -> str:
+def clean(text: str) -> str:
     text = unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n")
-    text = text.replace(" ", " ").replace("​", "")
+    text = text.replace("\xa0", " ").replace("\u200b", "")
     return "\n".join(line.rstrip() for line in text.split("\n")).strip()
 
 
-# ------------------------------------------------------------- метаданные
-
-def _family(title: str) -> str:
-    """Ключ для связывания документов: номер договора либо название без редакции."""
+def family_key(title: str) -> str:
     match = CONTRACT_NO_RE.search(title)
     if match:
         return "contract:" + "-".join(match.groups()).lower()
@@ -136,7 +133,7 @@ def _family(title: str) -> str:
     return "title:" + " ".join(base.split())
 
 
-def _status(title: str, text: str) -> str:
+def detect_status(title: str, text: str) -> str:
     head = "\n".join(text.split("\n")[:3])
     if REVOKED_RE.search(title) or re.search(r"УТРАТИЛА?\s+СИЛУ", head):
         return "утратил силу"
@@ -145,138 +142,160 @@ def _status(title: str, text: str) -> str:
     return ""
 
 
-def _make_document(path: str, text: str) -> Document:
+def make_document(path: str, text: str) -> Document:
+    # имя файла выглядит как "<категория>__<название>.txt"
     stem = PurePosixPath(path).stem
     category, _, name = stem.partition("__")
     if not name:
-        parent = PurePosixPath(path).parent.name
-        category, name = (parent or "документы"), stem
+        category, name = PurePosixPath(path).parent.name or "документы", stem
     title = name.replace("_", " ").strip()
+
     doc = Document(
         id="d" + hashlib.sha1(path.encode("utf-8")).hexdigest()[:10],
-        path=path,
         title=title,
         category=category.strip(),
-        status=_status(title, text),
+        status=detect_status(title, text),
         text=text,
-        family=_family(title),
+        family=family_key(title),
     )
-    first = text.split("\n", 1)[0]
-    if first.lower().startswith("источник:"):
-        doc.source_line = first[len("источник:"):].strip()
-    pos = 0
-    for line in text.split("\n"):
+    first_line = text.split("\n", 1)[0]
+    if first_line.lower().startswith("источник:"):
+        doc.source_line = first_line[len("источник:"):].strip()
+    for pos, line in iter_lines(text):
         if INJECTION_RE.search(line):
             doc.injection_spans.append((pos, pos + len(line)))
-            print(f"[kb] в документе «{title}» исключена строка с инструкцией для ИИ",
-                  file=sys.stderr)
-        pos += len(line) + 1
+            print(f'[kb] "{title}": исключена строка с инструкцией для ИИ', file=sys.stderr)
     return doc
 
 
-def load_documents(zip_path: str | Path) -> list[Document]:
-    documents: list[Document] = []
+def load_documents(zip_path) -> list[Document]:
+    documents = []
     with zipfile.ZipFile(zip_path) as archive:
-        for info in sorted(archive.infolist(), key=_decode_name):
-            name = _decode_name(info)
-            if info.is_dir() or name.startswith("__MACOSX/") or PurePosixPath(name).name.startswith("."):
+        for info in sorted(archive.infolist(), key=decode_name):
+            name = decode_name(info)
+            path = PurePosixPath(name)
+            if info.is_dir() or name.startswith("__MACOSX/") or path.name.startswith("."):
                 continue
-            suffix = PurePosixPath(name).suffix.lower()
+            suffix = path.suffix.lower()
             if suffix not in SUPPORTED:
                 continue
             raw = archive.read(info)
             try:
-                text = _read_docx(raw) if suffix == ".docx" else _decode_text(raw)
-            except (KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
-                print(f"[kb] пропущен нечитаемый документ: {name}", file=sys.stderr)
+                text = read_docx(raw) if suffix == ".docx" else decode_text(raw)
+            except (KeyError, ValueError, zipfile.BadZipFile, ElementTree.ParseError):
+                print(f"[kb] не удалось прочитать {name}", file=sys.stderr)
                 continue
-            text = _clean(text)
+            text = clean(text)
             if text:
-                documents.append(_make_document(name, text))
+                documents.append(make_document(name, text))
     if not documents:
-        raise ValueError("В архиве базы знаний нет читаемых документов")
+        raise ValueError("в архиве базы знаний нет читаемых документов")
     return documents
 
 
-# --------------------------------------------------------------- фрагменты
-
-def _iter_lines(text: str):
-    pos = 0
-    for line in text.split("\n"):
-        yield pos, line
-        pos += len(line) + 1
-
-
-def _label(doc: Document, lines: list[tuple[int, str]], article: str, point: str) -> str:
+def chunk_label(doc: Document, lines, article: str, point: str) -> str:
     if doc.is_law:
-        first_point = point
-        for _, line in lines:
-            match = POINT_RE.match(line)
-            if match:
-                first_point = first_point or match.group(1)
-                break
+        first_line = lines[0][1]
+        if (m := ARTICLE_RE.match(first_line)):
+            article, point = m.group(1), ""
+        elif (m := POINT_RE.match(first_line)):
+            point = m.group(1)
+        if not point:
+            for _, line in lines:
+                match = POINT_RE.match(line)
+                if match:
+                    point = match.group(1)
+                    break
         parts = []
         if article:
             parts.append(f"ст. {article}")
-        if first_point:
-            parts.append(f"п. {first_point}")
+        if point:
+            parts.append(f"п. {point}")
         return ", ".join(parts)
+
     clauses = [m.group(1) for _, line in lines if (m := CLAUSE_RE.match(line))]
     if not clauses:
         return ""
-    return f"п. {clauses[0]}" if len(clauses) == 1 else f"пп. {clauses[0]}–{clauses[-1]}"
+    if len(clauses) == 1:
+        return f"п. {clauses[0]}"
+    return f"пп. {clauses[0]}-{clauses[-1]}"
 
 
 def chunk_document(doc: Document, target_chars: int, first_id: int = 0) -> list[Chunk]:
-    """Режет документ по границам строк (абзац/пункт никогда не разрывается)."""
-    chunks: list[Chunk] = []
-    current: list[tuple[int, str]] = []
+    """Режем только по границам строк, абзац или пункт никогда не разрывается."""
+    chunks = []
+    current = []
     size = 0
-    article = point = ""            # контекст на начало текущего фрагмента
-    live_article = live_point = ""  # контекст на текущую строку
+    article = point = ""            # статья и пункт на начало текущего фрагмента
+    cur_article = cur_point = ""    # на текущую строку
 
-    def flush() -> None:
+    def flush():
         nonlocal current, size, article, point
         if current:
             start = current[0][0]
             end = current[-1][0] + len(current[-1][1])
-            chunks.append(Chunk(first_id + len(chunks), doc.id, start, end,
-                                _label(doc, current, article, point)))
+            label = chunk_label(doc, current, article, point)
+            chunks.append(Chunk(first_id + len(chunks), doc.id, start, end, label))
         current, size = [], 0
-        article, point = live_article, live_point
+        article, point = cur_article, cur_point
 
-    for pos, line in _iter_lines(doc.text):
+    for pos, line in iter_lines(doc.text):
         if not line.strip():
             continue
         if current and size + len(line) > target_chars:
             flush()
         current.append((pos, line))
         size += len(line) + 1
-        if doc.is_law:
-            if (m := ARTICLE_RE.match(line)):
-                live_article, live_point = m.group(1), ""
-                if len(current) == 1:
-                    article, point = live_article, ""
-            elif (m := POINT_RE.match(line)):
-                live_point = m.group(1)
+        if not doc.is_law:
+            continue
+        if (m := ARTICLE_RE.match(line)):
+            cur_article, cur_point = m.group(1), ""
+            if len(current) == 1:
+                article, point = cur_article, ""
+        elif (m := POINT_RE.match(line)):
+            cur_point = m.group(1)
     flush()
     return chunks
 
 
-def build_chunks(documents: list[Document], law_chars: int, doc_chars: int) -> list[Chunk]:
-    chunks: list[Chunk] = []
+def build_chunks(documents: list[Document]) -> list[Chunk]:
+    chunks = []
     for doc in documents:
-        target = law_chars if doc.is_law else doc_chars
-        chunks.extend(chunk_document(doc, target, first_id=len(chunks)))
+        size = LAW_CHUNK_CHARS if doc.is_law else DOC_CHUNK_CHARS
+        chunks.extend(chunk_document(doc, size, first_id=len(chunks)))
     return chunks
 
 
+def outline(doc: Document, max_line: int = 220, max_total: int = 6000) -> str:
+    """Начало каждого пункта большой статьи.
+
+    Поиск по словам часто вытаскивает куски из середины статьи и пропускает
+    основную норму (например, "3. Налогообложение производится по ставке ...").
+    С таким обзором модель видит ее всегда.
+    """
+    lines = []
+    total = 0
+    for pos, line in iter_lines(doc.text):
+        if not (ARTICLE_RE.match(line) or POINT_RE.match(line)):
+            continue
+        if any(s <= pos < e for s, e in doc.injection_spans):
+            continue
+        piece = line.strip()
+        if len(piece) > max_line:
+            piece = piece[:max_line].rsplit(" ", 1)[0] + " ..."
+        if total + len(piece) > max_total:
+            lines.append("... (остальные пункты не показаны)")
+            break
+        lines.append(piece)
+        total += len(piece) + 1
+    return "\n".join(lines)
+
+
 def find_clause_spans(doc: Document, numbers: list[str]) -> list[tuple[int, int]]:
-    """Смещения строк, начинающихся с указанных номеров пунктов («3.1», «6.2»)."""
     wanted = set(numbers)
     spans = []
-    for pos, line in _iter_lines(doc.text):
-        match = CLAUSE_RE.match(line) or re.match(r"^\s*[«\"]?(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s", line)
+    for pos, line in iter_lines(doc.text):
+        match = QUOTED_CLAUSE_RE.match(line)
         if match and match.group(1) in wanted:
             spans.append((pos, pos + len(line)))
     return spans

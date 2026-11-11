@@ -1,13 +1,8 @@
-"""Собирает ZIP-сабмит для платформы: dist/submission.zip.
+"""Собирает dist/submission.zip для платформы.
 
-По регламенту в корне архива (без внешней папки) должны лежать solution.py,
-requirements.txt и дополнительные корневые .py-модули. Готовый индекс
-эмбеддингов (la_index_*.npy), если он есть в submission/, тоже кладётся в корень.
-
-Запуск:  .venv\\Scripts\\python scripts\\build_submission.py
+Платформа берет только файлы из корня архива: solution.py, остальные .py и requirements.txt.
+Если в submission/ лежит готовый индекс la_index_*.npy, он тоже попадет в архив.
 """
-
-from __future__ import annotations
 
 import ast
 import sys
@@ -17,55 +12,54 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "submission"
 OUT = ROOT / "dist" / "submission.zip"
-MAX_BYTES = 128 * 1024 * 1024
 ALLOWED = ROOT / "docs" / "platform-requirements.txt"
+MAX_SIZE = 128 * 1024 * 1024
 
 
-def check_requirements() -> None:
-    allowed = {line.strip() for line in ALLOWED.read_text(encoding="utf-8").splitlines() if line.strip()}
-    used = [line.strip() for line in (SRC / "requirements.txt").read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.startswith("#")]
-    extra = [line for line in used if line not in allowed]
-    if extra:
-        sys.exit(f"В requirements.txt есть пакеты/версии вне разрешённого набора: {extra}")
+def read_requirements(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
 
 
-def check_imports(files: list[Path]) -> None:
-    """Ловит забытые модули и синтаксические ошибки до траты попытки сабмита."""
-    local = {path.stem for path in files}
-    allowed_roots = {"httpx", "numpy"} | local
-    stdlib = set(sys.stdlib_module_names)
+def check_imports(files, packages):
+    """Все импорты должны быть из stdlib, из requirements.txt или из соседних модулей."""
+    known = set(sys.stdlib_module_names) | set(packages) | {f.stem for f in files}
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            names = []
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 names = [node.module]
+            else:
+                continue
             for name in names:
-                root = name.split(".")[0]
-                if root not in stdlib and root not in allowed_roots:
-                    sys.exit(f"{path.name}: импорт «{name}» не покрыт submission/requirements.txt")
+                if name.split(".")[0] not in known:
+                    sys.exit(f"{path.name}: импорт {name} не покрыт requirements.txt")
 
 
-def main() -> None:
+def main():
     files = sorted(SRC.glob("*.py"))
-    if not (SRC / "solution.py").is_file():
-        sys.exit("Нет submission/solution.py")
-    check_requirements()
-    check_imports(files)
-    extras = sorted(SRC.glob("la_index_*.npy"))
+    if SRC / "solution.py" not in files:
+        sys.exit("нет submission/solution.py")
+
+    requirements = read_requirements(SRC / "requirements.txt")
+    extra = set(requirements) - set(read_requirements(ALLOWED))
+    if extra:
+        sys.exit(f"пакеты не из разрешенного списка: {sorted(extra)}")
+    check_imports(files, [line.split("==")[0] for line in requirements])
+
     OUT.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in [*files, SRC / "requirements.txt", *extras]:
+        for path in [*files, SRC / "requirements.txt", *sorted(SRC.glob("la_index_*.npy"))]:
             archive.write(path, path.name)
+
     size = OUT.stat().st_size
-    if size > MAX_BYTES:
-        sys.exit(f"Архив {size / 1e6:.1f} МБ превышает лимит 128 МБ")
-    print(f"Готово: {OUT} ({size / 1024:.0f} КБ)")
+    if size > MAX_SIZE:
+        sys.exit(f"архив {size / 1e6:.1f} МБ, лимит 128 МБ")
+    print(f"{OUT} ({size / 1024:.0f} КБ)")
     for name in zipfile.ZipFile(OUT).namelist():
-        print("  ", name)
+        print("  " + name)
 
 
 if __name__ == "__main__":

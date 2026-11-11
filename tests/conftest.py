@@ -7,41 +7,38 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "submission"))
 
-from la_config import load_settings  # noqa: E402
-from la_pipeline import Assistant  # noqa: E402
+from la_config import load_settings
+from la_pipeline import Assistant
 
 KB_PATH = ROOT / "data" / "knowledge-base.zip"
 
 
 class FakeClient:
-    """Заменяет API моделей: тесты не ходят в сеть."""
-
     available = True
 
-    def __init__(self, reply: str = "Тестовый ответ (п. 3.1).\nФРАГМЕНТЫ: 1") -> None:
+    def __init__(self, reply="Тестовый ответ (п. 3.1).\nФРАГМЕНТЫ: 1"):
         self.reply = reply
-        self.calls: list[list[dict]] = []
+        self.calls = []
 
     def chat(self, messages, max_tokens=None, temperature=None):
         self.calls.append(messages)
         return self.reply
 
     def embed(self, texts, batch=32):
-        raise RuntimeError("эмбеддинги в тестах отключены")
+        raise RuntimeError("no embeddings in tests")
 
     def rerank(self, query, documents, top_n):
-        raise RuntimeError("реранкер в тестах отключён")
+        raise RuntimeError("no reranker in tests")
 
 
 @pytest.fixture(scope="session")
 def settings():
-    return replace(load_settings(), api_base="", llm_key="", use_embeddings=False,
-                   use_reranker=False, self_check=False)
+    return replace(load_settings(), api_base="", llm_key="",
+                   use_embeddings=False, use_reranker=False, self_check=False)
 
 
 @pytest.fixture(scope="session")
 def assistant(settings):
-    """Ассистент без LLM: только загрузка базы и поиск BM25."""
     return Assistant(KB_PATH, settings)
 
 
