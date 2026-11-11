@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+frontend/dist/
+dist/
+submission.csv
+submission/la_index_*.npy
+.idea/
+*.iml
+.claude/

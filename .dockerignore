@@ -1,0 +1,12 @@
+.git
+.env
+.venv
+.idea
+.claude
+**/__pycache__
+**/node_modules
+frontend/dist
+dist
+tests
+docs
+submission.csv
