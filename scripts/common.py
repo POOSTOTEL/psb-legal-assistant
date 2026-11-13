@@ -36,8 +36,8 @@ def count_tokens(client):
     lock = threading.Lock()
     post = client._post
 
-    def wrapper(path, key, payload):
-        result = post(path, key, payload)
+    def wrapper(*args):
+        result = post(*args)
         stats = result.get("usage") or {}
         with lock:
             usage["calls"] += 1

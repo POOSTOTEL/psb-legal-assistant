@@ -41,10 +41,6 @@ REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", 
 TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа)\s*>", re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
-SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
-# так начинаются сведения, о которых не спрашивали; судья видит только эталон и снижает за них балл
-EXTRA_STARTS = ("дополнительно", "кроме того", "обратите внимание", "отмечу", "также отмечу",
-                "для справки", "примечание", "к сведению", "справочно")
 
 @dataclass
 class ContextUnit:
@@ -55,6 +51,7 @@ class ContextUnit:
     label: str
     whole: bool
     text: str | None = None   # для обзора статьи, который не является срезом документа
+    found: bool = True        # False у документов компании, которые поиск не нашел
 
     def body(self) -> str:
         if self.text is not None:
@@ -107,11 +104,8 @@ def parse_dialog(text: str) -> list[dict]:
 
 
 def tidy(text: str) -> str:
-    """Убирает разметку и предложения-довески, которых в ответе быть не должно."""
-    text = MARKUP_RE.sub("", text)
-    sentences = SENTENCE_END_RE.split(" ".join(text.split()))
-    kept = [s for s in sentences if not s.lower().startswith(EXTRA_STARTS)]
-    return " ".join(kept or sentences)
+    """Убирает разметку: судье и интерфейсу нужен обычный текст."""
+    return " ".join(MARKUP_RE.sub("", text).split())
 
 
 def one_line(text: str) -> str:
@@ -194,7 +188,8 @@ class Assistant:
         if hasattr(self.client, "deadline"):
             self.client.deadline = min(budget_end, total_deadline or budget_end)
         try:
-            self.index.build_embeddings(self.client, self.s.emb_model, self.s.api_base)
+            self.index.build_embeddings(self.client, self.s.emb_model,
+                                        self.s.retrieval_base or self.s.api_base)
         finally:
             if hasattr(self.client, "deadline"):
                 self.client.deadline = total_deadline
@@ -217,12 +212,11 @@ class Assistant:
         history = " ".join(m["content"] for m in messages[:-1])
         # последняя реплика важнее истории, поэтому она в запросе дважды
         query = expand_query(f"{question} {question} {history}".strip())
-        # вопрос впереди: при обрезке длинной истории он не должен потеряться
-        plain = f"{question} {history}".strip()
         client = self.client if self.embeddings_ready else None
-        hits = self.index.search(query, CANDIDATES, client, plain_query=plain)
-        hits = self.rerank(plain, hits)
-        return self.build_context(hits, self.mentioned_docs(plain))
+        hits = self.index.search(query, CANDIDATES, client)
+        # вопрос впереди: при обрезке длинной истории он не должен потеряться
+        hits = self.rerank(f"{question} {history}".strip(), hits)
+        return self.build_context(hits, self.mentioned_docs(f"{question} {history}"))
 
     def rerank(self, query: str, hits: list[int]) -> list[int]:
         if not self.s.use_reranker or not self.client.available or len(hits) < 2:
@@ -314,6 +308,16 @@ class Assistant:
             else:
                 # целиком только документ с самого верха выдачи
                 groups += add_chunk(index, whole_allowed=not pinned and groups == 0)
+
+        # Документов компании мало, и они короткие, поэтому остальные тоже отдаем модели:
+        # так она не пропустит допсоглашение, вторую редакцию или похожего контрагента
+        found = len(units)
+        for doc in self.documents:
+            if not doc.is_law and len(doc.text) <= FULL_DOC_CHARS and doc.id not in whole_docs:
+                add(doc, 0, len(doc.text), "", True, limit=float("inf"))
+                whole_docs.add(doc.id)
+        for unit in units[found:]:
+            unit.found = False
         return units
 
     def answer(self, messages: list[dict]) -> Result:
@@ -430,6 +434,8 @@ class Assistant:
         result = []
         for unit in units:
             cited = unit.ref in refs
+            if not cited and not unit.found:
+                continue
             spans = clause_spans.get(unit.ref, [])
             if cited and unit.whole and not spans:
                 # в ответе нет номера пункта (например, "ТК РФ, ст. 70"): ищем похожие абзацы

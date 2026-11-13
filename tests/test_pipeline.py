@@ -221,7 +221,13 @@ def test_colloquial_words(assistant, question, expected):
 def test_tidy():
     from la_pipeline import tidy
 
-    raw = ("**Да.** Арендная плата 450 000 рублей (п. 3.1). Дополнительно: пени 0,1% (п. 5.1). "
-           "Вносится до 5-го числа (п. 3.2).")
+    raw = "**Да.** Арендная плата 450 000 рублей (п. 3.1).\n- Вносится до 5-го числа (п. 3.2)."
     assert tidy(raw) == "Да. Арендная плата 450 000 рублей (п. 3.1). Вносится до 5-го числа (п. 3.2)."
-    assert tidy("Кроме того, ничего.") == "Кроме того, ничего."
+
+
+def test_company_docs_always_in_context(assistant):
+    units = assistant.retrieve([{"role": "user", "content": "Какая ставка НДС по статье 164 НК РФ?"}])
+    company = {doc.id for doc in assistant.documents if not doc.is_law}
+    assert company <= {unit.doc.id for unit in units}
+    hidden = [unit for unit in units if not unit.found]
+    assert hidden and all(not unit.doc.is_law for unit in hidden)

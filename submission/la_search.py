@@ -109,14 +109,13 @@ class HybridIndex:
             pass
         return True
 
-    def search(self, query: str, top: int, client=None, plain_query: str = "") -> list[int]:
-        """query - для BM25 (с синонимами и повтором вопроса), plain_query - для эмбеддера."""
+    def search(self, query: str, top: int, client=None) -> list[int]:
         scores = self.bm25.scores(tokenize(query))
         rankings = [[int(i) for i in np.argsort(-scores)[:top * 2] if scores[i] > 0]]
 
         if self.vectors is not None and client is not None:
             try:
-                q = as_matrix(client.embed([(plain_query or query)[:EMBED_TEXT_CHARS]]), 1)
+                q = as_matrix(client.embed([query[:EMBED_TEXT_CHARS]]), 1)
             except Exception as exc:
                 print(f"[search] не получили эмбеддинг запроса ({exc})", file=sys.stderr)
                 q = None
