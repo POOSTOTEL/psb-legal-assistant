@@ -90,14 +90,13 @@ class ApiClient:
             except (KeyError, IndexError, TypeError):
                 raise LLMError("неожиданный формат ответа /chat/completions") from None
             truncated = choice.get("finish_reason") == "length"
-            if content and not truncated:
-                return content
-            # лимит мог уйти на рассуждение или ответ оборвался на полуслове
+            if content:
+                # оборванный ответ не перезапрашиваем: это удваивает время прогона
+                return drop_unfinished_sentence(content) if truncated else content
+            # лимит целиком ушел на рассуждение, до ответа модель не дошла
             if truncated and attempt == 0:
                 limit *= 2
                 continue
-            if content:
-                return drop_unfinished_sentence(content)
             break
         raise LLMError("модель вернула пустой ответ")
 

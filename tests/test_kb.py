@@ -77,7 +77,7 @@ def test_law_labels(assistant):
             assert f"п. {match.group(1)}" in chunk.label, (doc.title, chunk.label)
 
 
-def test_truncated_answer_is_retried():
+def test_truncated_answer():
     from la_config import load_settings
     from la_llm import ApiClient
 
@@ -87,8 +87,10 @@ def test_truncated_answer_is_retried():
     ]
     client = ApiClient(load_settings())
     client._post = lambda path, key, payload: replies.pop(0)
-    assert client.chat([{"role": "user", "content": "?"}]) == "Да. Договор можно подписать."
-    assert not replies
+    # непустой оборванный ответ не перезапрашиваем, только срезаем незаконченное предложение
+    replies[0]["choices"][0]["message"]["content"] = "Да. Договор можно подписать без"
+    assert client.chat([{"role": "user", "content": "?"}]) == "Да."
+    assert len(replies) == 1
 
 
 def test_bad_embeddings_fall_back_to_bm25(assistant):

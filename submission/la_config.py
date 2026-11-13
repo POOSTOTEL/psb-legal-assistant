@@ -84,7 +84,7 @@ def load_settings() -> Settings:
         use_reranker=env_flag("LA_USE_RERANKER", True),
         self_check=env_flag("LA_SELF_CHECK", False),
         max_units=max(1, env_int("LA_MAX_UNITS", 5)),
-        context_chars=env_int("LA_CONTEXT_CHARS", 24000),
+        context_chars=env_int("LA_CONTEXT_CHARS", 30000),
         # лимит платформы 20 минут, оставляем запас на запись файла
         time_budget_sec=env_int("LA_TIME_BUDGET_SEC", 17 * 60),
     )

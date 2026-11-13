@@ -11,13 +11,13 @@ import time
 from dataclasses import dataclass, field
 
 from la_config import Settings, load_settings
-from la_check import unsupported_values
+from la_check import ARTICLE_REF_RE, CLAUSE_NO, CLAUSE_REF_RE, NUMBER, unsupported_refs
 from la_kb import (CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
                    iter_lines, load_documents, outline)
 from la_llm import ApiClient
 from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DIALOG_TEMPLATE,
                         FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
-                        UNVERIFIED_ANSWER, USER_TEMPLATE)
+                        USER_TEMPLATE)
 from la_search import HybridIndex
 from la_terms import expand_query
 from la_text import tokenize
@@ -27,7 +27,8 @@ CANDIDATES = 24
 RERANK_TOP = 10
 FULL_DOC_CHARS = 7000       # документы короче отдаем модели целиком
 MAX_OUTLINES = 3
-MAX_CHUNKS_PER_DOC = 2      # иначе одна большая статья занимает весь контекст
+WHOLE_LAW_CHARS = 22000     # статью такого размера отдаем целиком, если вопрос про нее
+MAX_CHUNKS_PER_DOC = 4      # иначе одна большая статья занимает весь контекст
 MAX_PINNED = 4
 FAMILY_OVERFLOW = 1.25      # допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
 INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчитались за это время, работаем на BM25
@@ -38,23 +39,12 @@ TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Ass
 FRAGMENTS_RE = re.compile(r"\**ФРАГМЕНТЫ\**\s*:", re.IGNORECASE)
 REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", re.IGNORECASE | re.DOTALL)
 TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа)\s*>", re.IGNORECASE)
-NUMBER = r"\d+(?:\.\d+)?"
-# "ст. 164", "статьям 164, 224 и 284"
-ARTICLE_REF_RE = re.compile(
-    r"(?:ст\.|стать\w*)\s*((?:" + NUMBER + r"(?:\s*(?:,|и)\s*)?)+)", re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
 SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
 # так начинаются сведения, о которых не спрашивали; судья видит только эталон и снижает за них балл
 EXTRA_STARTS = ("дополнительно", "кроме того", "обратите внимание", "отмечу", "также отмечу",
                 "для справки", "примечание", "к сведению", "справочно")
-CLAUSE_NO = r"\d{1,2}(?:\.\d{1,2}){1,3}"
-# "п. 3.1", "пп. 3.1, 3.2 и 3.4", "пунктом 6.2"
-CLAUSE_REF_RE = re.compile(
-    r"(?:п\.|пп\.|пункт\w*|подпункт\w*)\s*((?:" + CLAUSE_NO + r"(?:\s*(?:,|и|\u2013|-)\s*)?)+)",
-    re.IGNORECASE,
-)
-
 
 @dataclass
 class ContextUnit:
@@ -277,10 +267,21 @@ class Assistant:
                     whole_docs.add(member.id)
             return True
 
-        def add_chunk(index):
+        # если в вопросе названо несколько статей, каждой достается меньше места
+        per_doc = MAX_CHUNKS_PER_DOC if len(pinned) < 2 else 2
+
+        def add_chunk(index, whole_allowed=False):
             chunk = self.chunks[index]
             doc = self.docs[chunk.doc_id]
-            if index in seen_chunks or chunks_per_doc.get(doc.id, 0) >= MAX_CHUNKS_PER_DOC:
+            if doc.id in whole_docs:
+                return False
+            # Фрагменты средней по размеру статьи часто рвут норму посередине (шкала ставок,
+            # часть со штрафом), поэтому для главного документа берем текст целиком
+            if whole_allowed and not chunks_per_doc.get(doc.id) and len(doc.text) <= WHOLE_LAW_CHARS:
+                if add(doc, 0, len(doc.text), "", True):
+                    whole_docs.add(doc.id)
+                    return True
+            if index in seen_chunks or chunks_per_doc.get(doc.id, 0) >= per_doc:
                 return False
             if doc.id not in outlined and len(outlined) < MAX_OUTLINES:
                 overview = outline(doc)
@@ -301,7 +302,7 @@ class Assistant:
             own = [i for i in hits if self.chunks[i].doc_id == doc.id]
             if not own:
                 own = [chunk.id for chunk in self.chunks if chunk.doc_id == doc.id]
-            groups += add_chunk(own[0])
+            groups += add_chunk(own[0], whole_allowed=len(pinned) == 1)
 
         for index in hits:
             if groups >= max(self.s.max_units, len(pinned) + 2):
@@ -310,7 +311,8 @@ class Assistant:
             if len(doc.text) <= FULL_DOC_CHARS:
                 groups += add_small(doc)
             else:
-                groups += add_chunk(index)
+                # целиком только документ с самого верха выдачи
+                groups += add_chunk(index, whole_allowed=not pinned and groups == 0)
         return units
 
     def answer(self, messages: list[dict]) -> Result:
@@ -350,17 +352,22 @@ class Assistant:
             return Result(FALLBACK_ANSWER, "error", self.sources(units, [], ""), timings)
         text, refs = split_answer(raw, len(units))
 
-        # числа, даты и номера пунктов из ответа должны быть в контексте или в диалоге
+        # пункты, статьи, договоры и даты из ответа должны быть в контексте или в диалоге
+        status = "ok"
         reference = "\n".join([context, history, question])
-        missing = unsupported_values(text, reference)
+        missing = unsupported_refs(text, reference)
         if missing:
             print(f"[assistant] нет в контексте: {missing}, прошу переписать", file=sys.stderr)
-            text, refs = self.rewrite(prompt, raw, missing, len(units))
-            if not text or unsupported_values(text, reference):
-                return Result(UNVERIFIED_ANSWER, "unverified", self.sources(units, [], ""), timings)
+            fixed, fixed_refs = self.rewrite(prompt, raw, missing, len(units))
+            left = unsupported_refs(fixed, reference) if fixed else missing
+            if fixed and len(left) < len(missing):
+                text, refs = fixed, fixed_refs
+            if left:
+                # ответ отдаем как есть, но в интерфейсе помечаем, что ссылки не подтвердились
+                status = "unverified"
 
         timings["total"] = round(time.time() - started, 2)
-        return Result(one_line(text) or FALLBACK_ANSWER, "ok",
+        return Result(one_line(text) or FALLBACK_ANSWER, status,
                       self.sources(units, refs, text), timings)
 
     def rewrite(self, prompt: list[dict], draft: str, missing: list[str], units_count: int):
