@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { api } from '../api'
 import type { DocumentFocus, DocumentFull, Span } from '../types'
@@ -34,7 +35,7 @@ watch(
       if (props.focus?.docId !== focus.docId) return
       doc.value = cache.get(focus.docId)!
       await nextTick()
-      const target = body.value?.querySelector('mark.evidence')
+      const target = body.value?.querySelector('[data-evidence]')
       if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' })
       else body.value?.scrollTo({ top: 0 })
     } catch (e) {
@@ -69,143 +70,67 @@ const segments = computed<Segment[]>(() => {
 })
 
 const evidenceCount = computed(() => segments.value.filter((s) => s.kind === 'evidence').length)
+
+// у законов в заголовке кодекс и статья, у остальных название документа
+const heading = computed(() => {
+  if (!doc.value) return 'Загрузка...'
+  return doc.value.subtitle ? `${doc.value.group}, ${doc.value.name}` : doc.value.title
+})
 </script>
 
 <template>
-  <section class="panel">
-    <div v-if="!focus" class="placeholder">
-      <h2>Просмотр документа</h2>
+  <section class="panel flex flex-col overflow-hidden">
+    <div v-if="!focus" class="m-auto max-w-[380px] p-6 text-center text-muted">
+      <h2 class="mb-1.5 text-lg font-bold text-ink">Просмотр документа</h2>
       <p>Выберите документ в базе знаний или нажмите на источник под ответом.</p>
     </div>
 
     <template v-else>
-      <header>
-        <div class="heading">
-          <h2>{{ doc?.title ?? 'Загрузка...' }}</h2>
-          <button class="close" aria-label="Закрыть документ" @click="$emit('close')">&times;</button>
+      <header class="border-b border-line bg-surface-2 px-4 py-3">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h2 class="text-base font-bold">{{ heading }}</h2>
+            <p v-if="doc?.subtitle" class="text-[13px] text-muted">{{ doc.subtitle }}</p>
+          </div>
+          <button class="rounded-lg p-1 text-muted hover:bg-line" aria-label="Закрыть документ" @click="$emit('close')">
+            <X :size="16" />
+          </button>
         </div>
-        <div v-if="doc" class="meta">
-          <span class="badge neutral">{{ doc.category }}</span>
-          <span v-if="doc.status" class="badge" :class="doc.status === 'утратил силу' ? 'danger' : 'ok'">
+        <div v-if="doc" class="mt-2 flex flex-wrap gap-1.5">
+          <span class="badge badge-neutral">{{ doc.category }}</span>
+          <span v-if="doc.status" class="badge" :class="doc.status === 'утратил силу' ? 'badge-danger' : 'badge-ok'">
             {{ doc.status }}
           </span>
-          <span v-if="evidenceCount" class="badge warn">подсвечено фрагментов: {{ evidenceCount }}</span>
+          <span v-if="evidenceCount" class="badge badge-warn">подсвечено фрагментов: {{ evidenceCount }}</span>
         </div>
-        <p v-if="doc?.has_injection" class="notice">
+        <p v-if="doc?.has_injection" class="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-[13px] text-danger">
           В документе есть текст, адресованный ИИ-ассистенту. Он исключён из поиска и не учитывается в ответах.
         </p>
       </header>
 
-      <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <div v-else ref="body" class="body" :class="{ dim: loading }">
+      <p v-if="error" class="px-4 py-3 text-danger" role="alert">{{ error }}</p>
+      <div
+        v-else
+        ref="body"
+        class="min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap wrap-anywhere p-4 text-sm leading-[1.65]"
+        :class="{ 'opacity-50': loading }"
+      >
         <template v-for="(segment, index) in segments" :key="index">
-          <mark v-if="segment.kind === 'evidence'" class="evidence">{{ segment.text }}</mark>
-          <mark v-else-if="segment.kind === 'injection'" class="injection" title="Исключено из контекста модели">{{ segment.text }}</mark>
+          <mark
+            v-if="segment.kind === 'evidence'"
+            data-evidence
+            class="rounded-[3px] bg-mark py-0.5 shadow-[0_0_0_2px_var(--color-mark)]"
+            >{{ segment.text }}</mark
+          >
+          <mark
+            v-else-if="segment.kind === 'injection'"
+            class="bg-danger-soft text-danger line-through"
+            title="Исключено из контекста модели"
+            >{{ segment.text }}</mark
+          >
           <span v-else>{{ segment.text }}</span>
         </template>
       </div>
     </template>
   </section>
 </template>
-
-<style scoped>
-.panel {
-  display: flex;
-  flex-direction: column;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-.placeholder {
-  margin: auto;
-  max-width: 380px;
-  padding: 24px;
-  text-align: center;
-  color: var(--muted);
-}
-
-.placeholder h2 {
-  color: var(--text);
-  margin: 0 0 6px;
-}
-
-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-2);
-}
-
-.heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-h2 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.close {
-  padding: 2px 8px;
-  border-radius: 8px;
-  color: var(--muted);
-}
-
-.close:hover {
-  background: var(--border);
-}
-
-.meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.notice {
-  margin: 8px 0 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 13px;
-}
-
-.body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: 14px;
-  line-height: 1.65;
-}
-
-.body.dim {
-  opacity: 0.5;
-}
-
-mark.evidence {
-  background: var(--mark);
-  padding: 2px 0;
-  border-radius: 3px;
-  box-shadow: 0 0 0 2px var(--mark);
-}
-
-mark.injection {
-  background: var(--danger-soft);
-  color: var(--danger);
-  text-decoration: line-through;
-}
-
-.error {
-  margin: 0;
-  padding: 12px 16px;
-  color: var(--danger);
-}
-</style>

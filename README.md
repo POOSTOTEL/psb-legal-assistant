@@ -47,6 +47,7 @@ docker compose up --build
 - `LLM_MODEL`, `EMB_MODEL`, `RERANKER_MODEL` - имена моделей;
 - `LA_USE_EMBEDDINGS`, `LA_USE_RERANKER` - выключить, если провайдер их не поддерживает;
 - `LA_SELF_CHECK` - самопроверка ответа, по умолчанию выключена;
+- `APP_BIND` - на каком адресе публикуется порт в docker compose, по умолчанию `127.0.0.1`;
 - `APP_PORT` - порт в docker compose.
 
 Ключей в репозитории нет, `.env` в `.gitignore`.
@@ -85,9 +86,10 @@ npm --prefix frontend run dev
 скрипт: `powershell -ExecutionPolicy Bypass -File scripts\dev_backend.ps1 -Mock`.
 
 То же без скрипта: `docker compose -f compose.yaml -f compose.dev.yaml up --build -d`
-(для заглушки добавить `-f compose.mock.yaml`). Порт 8000 слушает на всех интерфейсах, так что
-бэкенд виден и с других машин в той же сети; для фронтенда на другой машине адрес задается
-в `frontend/.env.local`: `API_TARGET=http://<ip>:8000`.
+(для заглушки добавить `-f compose.mock.yaml`). По умолчанию порт 8000 открыт только на самой
+машине. Чтобы бэкенд был виден коллегам в той же сети, в `.env` нужно поставить
+`APP_BIND=0.0.0.0`, а для фронтенда на другой машине прописать адрес в `frontend/.env.local`:
+`API_TARGET=http://<ip>:8000`.
 
 Скрипты:
 

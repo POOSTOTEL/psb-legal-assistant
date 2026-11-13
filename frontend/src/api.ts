@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatResponse, DocumentFull, DocumentInfo, Health } from './types'
+import type { ChatMessage, ChatResponse, DocumentFull, DocumentInfo, Health, SearchHit } from './types'
 
 // в модель уходит только хвост диалога, иначе длинная беседа упирается в лимит запроса
 const HISTORY_LIMIT = 20
@@ -17,6 +17,10 @@ export const api = {
   health: () => request<Health>('/api/health'),
   documents: () => request<DocumentInfo[]>('/api/documents'),
   document: (id: string) => request<DocumentFull>(`/api/documents/${encodeURIComponent(id)}`),
+  search: (query: string, category: string) => {
+    const params = new URLSearchParams({ q: query, category })
+    return request<SearchHit[]>(`/api/search?${params}`)
+  },
   chat: (messages: ChatMessage[]) =>
     request<ChatResponse>('/api/chat', {
       method: 'POST',

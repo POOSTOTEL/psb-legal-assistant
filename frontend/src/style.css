@@ -1,80 +1,71 @@
-:root {
-  --bg: #f3f4f8;
-  --surface: #ffffff;
-  --surface-2: #f8f9fc;
-  --border: #dfe2ea;
-  --text: #1b1f2a;
-  --muted: #667085;
-  --accent: #2f4ea8;
-  --accent-soft: #e7ecfb;
-  --ok: #1d7a4f;
-  --ok-soft: #e3f4ea;
-  --warn: #9a5b00;
-  --warn-soft: #fff1d6;
-  --danger: #b3261e;
-  --danger-soft: #fde7e5;
-  --mark: #ffe58a;
-  --radius: 12px;
-  font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
-  font-size: 15px;
-  line-height: 1.5;
-  color: var(--text);
+@import "tailwindcss";
+
+@theme {
+  --color-page: #f3f4f8;
+  --color-surface: #ffffff;
+  --color-surface-2: #f8f9fc;
+  --color-line: #dfe2ea;
+  --color-ink: #1b1f2a;
+  --color-muted: #667085;
+  --color-accent: #2f4ea8;
+  --color-accent-soft: #e7ecfb;
+  --color-ok: #1d7a4f;
+  --color-ok-soft: #e3f4ea;
+  --color-warn: #9a5b00;
+  --color-warn-soft: #fff1d6;
+  --color-danger: #b3261e;
+  --color-danger-soft: #fde7e5;
+  --color-mark: #ffe58a;
+  --radius-panel: 12px;
+  /* уже этой ширины список документов уезжает в выдвижную панель */
+  --breakpoint-wide: 1100px;
+  --font-sans: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
 }
 
-* {
-  box-sizing: border-box;
+@layer base {
+  html,
+  body,
+  #app {
+    @apply h-full;
+  }
+
+  body {
+    @apply m-0 bg-page font-sans text-[15px] leading-normal text-ink;
+  }
+
+  button {
+    @apply cursor-pointer;
+  }
+
+  button:focus-visible,
+  textarea:focus-visible,
+  input:focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+  }
 }
 
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-}
+@layer components {
+  .panel {
+    @apply rounded-panel border border-line bg-surface;
+  }
 
-body {
-  background: var(--bg);
-}
+  .badge {
+    @apply inline-block whitespace-nowrap rounded-full px-2 py-px text-xs font-semibold;
+  }
 
-button {
-  font: inherit;
-  color: inherit;
-  cursor: pointer;
-  border: none;
-  background: none;
-}
+  .badge-ok {
+    @apply bg-ok-soft text-ok;
+  }
 
-button:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
+  .badge-warn {
+    @apply bg-warn-soft text-warn;
+  }
 
-.badge {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
+  .badge-danger {
+    @apply bg-danger-soft text-danger;
+  }
 
-.badge.ok {
-  background: var(--ok-soft);
-  color: var(--ok);
-}
-
-.badge.warn {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.badge.danger {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.badge.neutral {
-  background: var(--accent-soft);
-  color: var(--accent);
+  .badge-neutral {
+    @apply bg-accent-soft text-accent;
+  }
 }

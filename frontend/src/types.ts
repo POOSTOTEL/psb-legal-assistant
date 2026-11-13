@@ -36,11 +36,22 @@ export interface DocumentInfo {
   category: string
   status: string
   has_injection: boolean
+  // группа внутри раздела ("Налоговый кодекс", "Договоры и допсоглашения"),
+  // короткое имя для списка и подпись (название статьи)
+  group: string
+  name: string
+  subtitle: string
 }
 
 export interface DocumentFull extends DocumentInfo {
   text: string
   injection_spans: Span[]
+}
+
+export interface SearchHit extends DocumentInfo {
+  label: string
+  snippet: string
+  span: Span | null
 }
 
 export interface Health {

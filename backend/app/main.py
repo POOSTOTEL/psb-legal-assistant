@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,10 +17,16 @@ load_dotenv(ROOT / ".env")
 sys.path.insert(0, str(ROOT / "submission"))
 
 from la_pipeline import Assistant
+from la_terms import expand_query
+
+from app import catalog
 
 KB_PATH = Path(os.getenv("KB_PATH") or ROOT / "data" / "knowledge-base.zip")
 STATIC_DIR = Path(os.getenv("STATIC_DIR") or ROOT / "frontend" / "dist")
 HISTORY_LIMIT = 20
+SEARCH_CANDIDATES = 40
+SEARCH_RESULTS = 15
+SNIPPET_CHARS = 220
 
 state = {}
 
@@ -51,6 +57,7 @@ def doc_info(doc):
         "category": doc.category,
         "status": doc.status,
         "has_injection": bool(doc.injection_spans),
+        **catalog.describe(doc),
     }
 
 
@@ -68,7 +75,32 @@ def health():
 
 @app.get("/api/documents")
 def list_documents():
-    return [doc_info(doc) for doc in state["assistant"].documents]
+    documents = sorted(state["assistant"].documents, key=catalog.sort_key)
+    return [doc_info(doc) for doc in documents]
+
+
+@app.get("/api/search")
+def search_documents(q: str = Query(min_length=2, max_length=300), category: str = ""):
+    """Поиск по тексту документов: лучший фрагмент на документ."""
+    assistant = state["assistant"]
+    results = []
+    seen = set()
+    for index in assistant.index.search(expand_query(q), SEARCH_CANDIDATES):
+        chunk = assistant.chunks[index]
+        doc = assistant.docs[chunk.doc_id]
+        if doc.id in seen or (category and doc.category != category):
+            continue
+        seen.add(doc.id)
+        snippet = " ".join(doc.safe_text(chunk.start, chunk.end).split())
+        results.append({
+            **doc_info(doc),
+            "label": chunk.label,
+            "snippet": snippet[:SNIPPET_CHARS],
+            "span": {"start": chunk.start, "end": chunk.end},
+        })
+        if len(results) == SEARCH_RESULTS:
+            break
+    return results
 
 
 @app.get("/api/documents/{doc_id}")

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { BookOpen } from '@lucide/vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
 import ChatPanel from './components/ChatPanel.vue'
 import DocumentList from './components/DocumentList.vue'
@@ -13,6 +14,8 @@ const loading = ref(false)
 const error = ref('')
 const draft = ref('')
 const focus = ref<DocumentFocus | null>(null)
+// на узком экране список документов открывается поверх чата
+const listOpen = ref(false)
 
 onMounted(async () => {
   try {
@@ -49,6 +52,18 @@ async function send(text: string) {
   }
 }
 
+function openDocument(target: DocumentFocus) {
+  focus.value = target
+  listOpen.value = false
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') listOpen.value = false
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+
 function reset() {
   messages.value = []
   focus.value = null
@@ -57,30 +72,44 @@ function reset() {
 </script>
 
 <template>
-  <div class="layout">
-    <header class="topbar">
-      <div class="brand">
-        <span class="logo">ЮА</span>
-        <strong>Юридический ассистент</strong>
+  <div class="flex h-full flex-col">
+    <header class="flex items-center justify-between gap-3 border-b border-line bg-surface px-5 py-2.5 max-md:px-3">
+      <div class="flex min-w-0 items-center gap-3">
+        <span class="grid size-[38px] shrink-0 place-items-center rounded-[10px] bg-accent text-[15px] font-bold text-white">ЮА</span>
+        <strong class="truncate">Юридический ассистент</strong>
       </div>
-      <div class="status" v-if="health">
-        <span class="badge neutral">Документов: {{ health.documents }}</span>
-        <span class="badge" :class="health.llm ? 'ok' : 'warn'">
+      <button
+        class="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-line px-2.5 py-1.5 text-[13px] font-semibold hover:border-accent wide:hidden"
+        :aria-expanded="listOpen"
+        @click="listOpen = true"
+      >
+        <BookOpen :size="16" />
+        База знаний
+      </button>
+      <div v-if="health" class="flex flex-wrap justify-end gap-1.5 max-wide:hidden">
+        <span class="badge badge-neutral">Документов: {{ health.documents }}</span>
+        <span class="badge" :class="health.llm ? 'badge-ok' : 'badge-warn'">
           {{ health.llm ? `Модель: ${health.model}` : 'Модель не подключена' }}
         </span>
-        <span class="badge" :class="health.embeddings ? 'ok' : 'neutral'">
+        <span class="badge" :class="health.embeddings ? 'badge-ok' : 'badge-neutral'">
           {{ health.embeddings ? 'Гибридный поиск' : 'Полнотекстовый поиск' }}
         </span>
       </div>
     </header>
 
-    <main class="columns">
-      <DocumentList
-        class="col-docs"
-        :documents="documents"
-        :active-id="focus?.docId ?? null"
-        @open="(id) => (focus = { docId: id, spans: [] })"
-      />
+    <main
+      class="grid min-h-0 flex-1 grid-cols-[300px_minmax(360px,1fr)_minmax(360px,1fr)] gap-3 p-3 *:min-h-0 max-wide:grid-cols-2 max-md:auto-rows-[minmax(60vh,1fr)] max-md:grid-cols-1 max-md:overflow-y-auto"
+    >
+      <div class="max-wide:fixed max-wide:inset-0 max-wide:z-20" :class="listOpen ? 'max-wide:flex' : 'max-wide:hidden'">
+        <DocumentList
+          class="h-full max-wide:w-80 max-wide:max-w-[85vw] max-wide:rounded-none max-wide:border-y-0 max-wide:border-l-0"
+          :documents="documents"
+          :active-id="focus?.docId ?? null"
+          @open="openDocument"
+          @close="listOpen = false"
+        />
+        <button class="flex-1 cursor-default bg-ink/40 wide:hidden" aria-label="Закрыть базу знаний" @click="listOpen = false" />
+      </div>
       <ChatPanel
         v-model:draft="draft"
         :messages="messages"
@@ -94,79 +123,3 @@ function reset() {
     </main>
   </div>
 </template>
-
-<style scoped>
-.layout {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-}
-
-.topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 10px 20px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.logo {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: flex-end;
-}
-
-.columns {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 260px minmax(360px, 1fr) minmax(360px, 1fr);
-  gap: 12px;
-  padding: 12px;
-}
-
-.columns > * {
-  min-height: 0;
-}
-
-@media (max-width: 1100px) {
-  .columns {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .col-docs {
-    display: none;
-  }
-}
-
-@media (max-width: 760px) {
-  .columns {
-    grid-template-columns: minmax(0, 1fr);
-    grid-auto-rows: minmax(60vh, 1fr);
-    overflow-y: auto;
-  }
-  .status {
-    display: none;
-  }
-}
-</style>
