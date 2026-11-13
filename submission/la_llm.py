@@ -128,6 +128,9 @@ class ApiClient:
         })
         try:
             items = result.get("results") or result.get("data") or []
+            # на случай, если сервис вернул документы в исходном порядке, а не по убыванию оценки
+            if items and all("relevance_score" in item for item in items):
+                items = sorted(items, key=lambda item: -item["relevance_score"])
             indices = [int(item["index"]) for item in items]
         except (KeyError, TypeError, ValueError):
             raise LLMError("неожиданный формат ответа /rerank") from None

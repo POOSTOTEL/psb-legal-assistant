@@ -217,11 +217,12 @@ class Assistant:
         history = " ".join(m["content"] for m in messages[:-1])
         # последняя реплика важнее истории, поэтому она в запросе дважды
         query = expand_query(f"{question} {question} {history}".strip())
-        client = self.client if self.embeddings_ready else None
-        hits = self.index.search(query, CANDIDATES, client)
         # вопрос впереди: при обрезке длинной истории он не должен потеряться
-        hits = self.rerank(f"{question} {history}".strip(), hits)
-        return self.build_context(hits, self.mentioned_docs(f"{question} {history}"))
+        plain = f"{question} {history}".strip()
+        client = self.client if self.embeddings_ready else None
+        hits = self.index.search(query, CANDIDATES, client, plain_query=plain)
+        hits = self.rerank(plain, hits)
+        return self.build_context(hits, self.mentioned_docs(plain))
 
     def rerank(self, query: str, hits: list[int]) -> list[int]:
         if not self.s.use_reranker or not self.client.available or len(hits) < 2:
