@@ -34,6 +34,7 @@ CLAUSE_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s")
 QUOTED_CLAUSE_RE = re.compile(r'^\s*[\u00ab"]?(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s')
 POINT_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,2})?)\.\s")
 ARTICLE_RE = re.compile(r"^\s*Статья\s+(\d+(?:\.\d+)*)\.?\s", re.IGNORECASE)
+TITLE_ARTICLE_RE = re.compile(r"ст\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 REVOKED_RE = re.compile(r"утратил\w*\s+силу", re.IGNORECASE)
 
 
@@ -46,6 +47,7 @@ class Document:
     text: str
     family: str  # общий ключ у договора и его допсоглашений, у редакций одного регламента
     source_line: str = ""
+    article: str = ""   # номер статьи для законов, берется из имени файла
     injection_spans: list[tuple[int, int]] = field(default_factory=list)
 
     @property
@@ -158,6 +160,8 @@ def make_document(path: str, text: str) -> Document:
         text=text,
         family=family_key(title),
     )
+    if doc.is_law and (m := TITLE_ARTICLE_RE.search(title)):
+        doc.article = m.group(1)
     first_line = text.split("\n", 1)[0]
     if first_line.lower().startswith("источник:"):
         doc.source_line = first_line[len("источник:"):].strip()

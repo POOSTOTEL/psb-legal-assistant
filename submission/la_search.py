@@ -49,6 +49,13 @@ class BM25:
         return result
 
 
+def as_matrix(vectors, rows: int) -> np.ndarray:
+    matrix = np.asarray(vectors, dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[0] != rows or not np.isfinite(matrix).all():
+        raise ValueError(f"неожиданная форма эмбеддингов: {matrix.shape}")
+    return matrix
+
+
 def normalize_rows(matrix: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -85,20 +92,17 @@ class HybridIndex:
             if not os.path.isfile(path):
                 continue
             try:
-                vectors = np.load(path)
+                self.vectors = as_matrix(np.load(path), len(inputs))
             except (OSError, ValueError):
                 continue
-            if vectors.shape[0] == len(inputs):
-                self.vectors = vectors
-                print(f"[search] эмбеддинги взяты из {path}", file=sys.stderr)
-                return True
+            print(f"[search] эмбеддинги взяты из {path}", file=sys.stderr)
+            return True
 
         try:
-            vectors = np.asarray(client.embed(inputs), dtype=np.float32)
+            self.vectors = normalize_rows(as_matrix(client.embed(inputs), len(inputs)))
         except Exception as exc:
             print(f"[search] эмбеддинги недоступны ({exc}), остается BM25", file=sys.stderr)
             return False
-        self.vectors = normalize_rows(vectors)
         try:
             np.save(tmp_path, self.vectors)
         except OSError:
@@ -111,7 +115,7 @@ class HybridIndex:
 
         if self.vectors is not None and client is not None:
             try:
-                q = np.asarray(client.embed([query[:EMBED_TEXT_CHARS]]), dtype=np.float32)
+                q = as_matrix(client.embed([query[:EMBED_TEXT_CHARS]]), 1)
             except Exception as exc:
                 print(f"[search] не получили эмбеддинг запроса ({exc})", file=sys.stderr)
                 q = None

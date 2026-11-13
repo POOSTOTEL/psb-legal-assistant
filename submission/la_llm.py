@@ -18,6 +18,13 @@ class LLMError(RuntimeError):
     pass
 
 
+def drop_unfinished_sentence(text: str) -> str:
+    if text.endswith((".", "!", "?", ")")):
+        return text
+    end = max(text.rfind(". "), text.rfind(".\n"))
+    return text[:end + 1] if end > 0 else text
+
+
 class ApiClient:
     def __init__(self, settings: Settings):
         self.s = settings
@@ -79,15 +86,18 @@ class ApiClient:
             })
             try:
                 choice = result["choices"][0]
-                content = choice["message"].get("content") or ""
+                content = (choice["message"].get("content") or "").strip()
             except (KeyError, IndexError, TypeError):
                 raise LLMError("неожиданный формат ответа /chat/completions") from None
-            if content.strip():
-                return content.strip()
-            # deepseek может потратить весь лимит на рассуждение и не дойти до ответа
-            if attempt == 0 and choice.get("finish_reason") == "length":
+            truncated = choice.get("finish_reason") == "length"
+            if content and not truncated:
+                return content
+            # лимит мог уйти на рассуждение или ответ оборвался на полуслове
+            if truncated and attempt == 0:
                 limit *= 2
                 continue
+            if content:
+                return drop_unfinished_sentence(content)
             break
         raise LLMError("модель вернула пустой ответ")
 

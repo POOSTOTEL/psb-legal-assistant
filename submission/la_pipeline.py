@@ -12,25 +12,36 @@ from dataclasses import dataclass, field
 
 from la_config import Settings, load_settings
 from la_check import unsupported_values
-from la_kb import Document, build_chunks, find_clause_spans, iter_lines, load_documents, outline
+from la_kb import (CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
+                   iter_lines, load_documents, outline)
 from la_llm import ApiClient
 from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DIALOG_TEMPLATE,
                         FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
                         UNVERIFIED_ANSWER, USER_TEMPLATE)
 from la_search import HybridIndex
-from la_text import tokenize
+from la_text import expand_abbreviations, tokenize
 
 MAX_ANSWER_CHARS = 10_000   # ограничение платформы
 CANDIDATES = 24
 RERANK_TOP = 10
 FULL_DOC_CHARS = 7000       # документы короче отдаем модели целиком
 MAX_OUTLINES = 3
+MAX_CHUNKS_PER_DOC = 2      # иначе одна большая статья занимает весь контекст
+MAX_PINNED = 4
+FAMILY_OVERFLOW = 1.25      # допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
+INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчитались за это время, работаем на BM25
 SNIPPET_CHARS = 400
 
 TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Assistant)\s*:\s*",
                      re.IGNORECASE | re.MULTILINE)
 FRAGMENTS_RE = re.compile(r"\**ФРАГМЕНТЫ\**\s*:", re.IGNORECASE)
 REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", re.IGNORECASE | re.DOTALL)
+TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа)\s*>", re.IGNORECASE)
+NUMBER = r"\d+(?:\.\d+)?"
+# "ст. 164", "статьям 164, 224 и 284"
+ARTICLE_REF_RE = re.compile(
+    r"(?:ст\.|стать\w*)\s*((?:" + NUMBER + r"(?:\s*(?:,|и)\s*)?)+)", re.IGNORECASE)
+POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 CLAUSE_NO = r"\d{1,2}(?:\.\d{1,2}){1,3}"
 # "п. 3.1", "пп. 3.1, 3.2 и 3.4", "пунктом 6.2"
 CLAUSE_REF_RE = re.compile(
@@ -131,6 +142,29 @@ def similar_lines(doc: Document, answer_tokens: set, limit: int = 2) -> list[tup
     return sorted((start, end) for _, start, end in scored[:limit])
 
 
+def outline_spans(doc: Document, answer: str, answer_tokens: set) -> list[tuple[int, int]]:
+    """Пункты большой статьи, на которые ссылается ответ по обзору."""
+    wanted = set(POINT_REF_RE.findall(answer))
+    named = []
+    best = (0.5, None)
+    for pos, line in iter_lines(doc.text):
+        match = POINT_RE.match(line)
+        if not match:
+            continue
+        span = (pos, pos + len(line))
+        if match.group(1) in wanted:
+            named.append(span)
+            continue
+        tokens = set(tokenize(line[:220]))
+        if len(tokens) >= 5:
+            share = len(tokens & answer_tokens) / len(tokens)
+            if share >= best[0]:
+                best = (share, span)
+    if named:
+        return named
+    return [best[1]] if best[1] else []
+
+
 class Assistant:
     def __init__(self, kb_path, settings: Settings | None = None, client=None):
         self.s = settings or load_settings()
@@ -140,7 +174,7 @@ class Assistant:
         self.chunks = build_chunks(self.documents)
         self.index = HybridIndex(self.documents, self.chunks)
         if self.client.available and self.s.use_embeddings:
-            self.index.build_embeddings(self.client, self.s.emb_model, self.s.api_base)
+            self.build_embeddings()
         print(f"[assistant] документов: {len(self.documents)}, фрагментов: {len(self.chunks)}, "
               f"LLM: {'да' if self.client.available else 'нет'}, "
               f"эмбеддинги: {'да' if self.embeddings_ready else 'нет'}", file=sys.stderr)
@@ -149,16 +183,41 @@ class Assistant:
     def embeddings_ready(self) -> bool:
         return self.index.vectors is not None
 
+    def build_embeddings(self):
+        # индексация не должна съесть время, отведенное на ответы
+        total_deadline = getattr(self.client, "deadline", None)
+        budget_end = time.time() + INDEX_BUDGET_SEC
+        if hasattr(self.client, "deadline"):
+            self.client.deadline = min(budget_end, total_deadline or budget_end)
+        try:
+            self.index.build_embeddings(self.client, self.s.emb_model, self.s.api_base)
+        finally:
+            if hasattr(self.client, "deadline"):
+                self.client.deadline = total_deadline
+
+    def mentioned_docs(self, text: str) -> list[Document]:
+        """Документы, прямо названные в вопросе: статья закона или номер договора."""
+        articles = set()
+        for group in ARTICLE_REF_RE.findall(text):
+            articles.update(re.findall(NUMBER, group))
+        contracts = {"contract:" + "-".join(m.groups()).lower()
+                     for m in CONTRACT_NO_RE.finditer(text.upper())}
+        found = []
+        for doc in self.documents:
+            if (doc.is_law and doc.article in articles) or doc.family in contracts:
+                found.append(doc)
+        return found[:MAX_PINNED]
+
     def retrieve(self, messages: list[dict]) -> list[ContextUnit]:
         question = messages[-1]["content"]
         history = " ".join(m["content"] for m in messages[:-1])
         # последняя реплика важнее истории, поэтому она в запросе дважды
-        query = f"{question} {question} {history}".strip()
+        query = expand_abbreviations(f"{question} {question} {history}".strip())
         client = self.client if self.embeddings_ready else None
         hits = self.index.search(query, CANDIDATES, client)
         # вопрос впереди: при обрезке длинной истории он не должен потеряться
         hits = self.rerank(f"{question} {history}".strip(), hits)
-        return self.build_context(hits)
+        return self.build_context(hits, self.mentioned_docs(f"{question} {history}"))
 
     def rerank(self, query: str, hits: list[int]) -> list[int]:
         if not self.s.use_reranker or not self.client.available or len(hits) < 2:
@@ -172,56 +231,72 @@ class Assistant:
         picked = [hits[i] for i in order]
         return picked + [i for i in hits if i not in picked]
 
-    def build_context(self, hits: list[int]) -> list[ContextUnit]:
+    def build_context(self, hits: list[int], pinned=()) -> list[ContextUnit]:
         units = []
         whole_docs = set()
         outlined = set()
         seen_chunks = set()
-        groups = 0   # договор со своими допсоглашениями считается за один блок
+        chunks_per_doc = {}
         used = 0
 
-        def add(doc, start, end, label, whole, text=None):
+        def add(doc, start, end, label, whole, text=None, limit=self.s.context_chars):
             nonlocal used
             size = len(text) if text is not None else end - start
-            if units and used + size > self.s.context_chars:
+            if units and used + size > limit:
                 return False
             units.append(ContextUnit(len(units) + 1, doc, start, end, label, whole, text))
             used += size
             return True
 
-        for index in hits:
-            if groups >= self.s.max_units:
-                break
+        def add_small(doc):
+            """Короткий документ целиком и вместе с ним допсоглашения и другие редакции."""
+            if doc.id in whole_docs or not add(doc, 0, len(doc.text), "", True):
+                return False
+            whole_docs.add(doc.id)
+            for member in self.documents:
+                if member.family != doc.family or member.id in whole_docs:
+                    continue
+                if len(member.text) > FULL_DOC_CHARS:
+                    continue
+                if add(member, 0, len(member.text), "", True,
+                       limit=self.s.context_chars * FAMILY_OVERFLOW):
+                    whole_docs.add(member.id)
+            return True
+
+        def add_chunk(index):
             chunk = self.chunks[index]
             doc = self.docs[chunk.doc_id]
-
-            if len(doc.text) <= FULL_DOC_CHARS:
-                if doc.id in whole_docs:
-                    continue
-                # вместе с документом берем связанные: допсоглашения, другие редакции
-                family = [d for d in self.documents
-                          if d.family == doc.family and len(d.text) <= FULL_DOC_CHARS]
-                family.sort(key=lambda d: d.id != doc.id)
-                added = False
-                for member in family:
-                    if member.id in whole_docs:
-                        continue
-                    if add(member, 0, len(member.text), "", True):
-                        whole_docs.add(member.id)
-                        added = True
-                if added:
-                    groups += 1
-                continue
-
-            if index in seen_chunks:
-                continue
+            if index in seen_chunks or chunks_per_doc.get(doc.id, 0) >= MAX_CHUNKS_PER_DOC:
+                return False
             if doc.id not in outlined and len(outlined) < MAX_OUTLINES:
                 overview = outline(doc)
                 if overview and add(doc, 0, 0, "обзор пунктов статьи", False, overview):
                     outlined.add(doc.id)
-            if add(doc, chunk.start, chunk.end, chunk.label, False):
-                seen_chunks.add(index)
-                groups += 1
+            if not add(doc, chunk.start, chunk.end, chunk.label, False):
+                return False
+            seen_chunks.add(index)
+            chunks_per_doc[doc.id] = chunks_per_doc.get(doc.id, 0) + 1
+            return True
+
+        groups = 0   # договор со своими допсоглашениями считается за один блок
+        # сначала документы, названные в вопросе, потом остальное по рангу
+        for doc in pinned:
+            if len(doc.text) <= FULL_DOC_CHARS:
+                groups += add_small(doc)
+                continue
+            own = [i for i in hits if self.chunks[i].doc_id == doc.id]
+            if not own:
+                own = [chunk.id for chunk in self.chunks if chunk.doc_id == doc.id]
+            groups += add_chunk(own[0])
+
+        for index in hits:
+            if groups >= max(self.s.max_units, len(pinned) + 2):
+                break
+            doc = self.docs[self.chunks[index].doc_id]
+            if len(doc.text) <= FULL_DOC_CHARS:
+                groups += add_small(doc)
+            else:
+                groups += add_chunk(index)
         return units
 
     def answer(self, messages: list[dict]) -> Result:
@@ -242,8 +317,10 @@ class Assistant:
             ("Пользователь: " if m["role"] == "user" else "Ассистент: ") + m["content"]
             for m in messages[:-1]
         )
+        # пользователь не должен закрывать наши теги и подсовывать свой блок базы знаний
+        history = TAG_RE.sub("", history)
+        question = TAG_RE.sub("", messages[-1]["content"])
         dialog = DIALOG_TEMPLATE.format(history=history) if history else ""
-        question = messages[-1]["content"]
 
         prompt = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -314,10 +391,11 @@ class Assistant:
                     found.append((overlap, unit.ref, (start, end)))
             if not found:
                 continue
-            # п. 3.1 есть почти в каждом договоре, берем тот документ, чей пункт ближе к ответу
-            best_ref = max(found, key=lambda item: item[0])[1]
-            for _, ref, span in found:
-                if ref == best_ref:
+            # п. 3.1 есть почти в каждом договоре: берем документы, чей пункт близок к ответу.
+            # При сравнении редакций подходят обе, поэтому не только лучший.
+            best = max(overlap for overlap, _, _ in found)
+            for overlap, ref, span in found:
+                if overlap >= max(1, 0.6 * best) or len(found) == 1:
                     result.setdefault(ref, []).append(span)
         return result
 
@@ -334,6 +412,8 @@ class Assistant:
             if cited and unit.whole and not spans:
                 # в ответе нет номера пункта (например, "ТК РФ, ст. 70"): ищем похожие абзацы
                 spans = similar_lines(unit.doc, answer_tokens)
+            if cited and unit.text is not None:
+                spans = outline_spans(unit.doc, answer, answer_tokens)
             if not spans and not unit.whole and unit.end > unit.start:
                 spans = [(unit.start, unit.end)]
             snippet = unit.doc.safe_text(*spans[0]) if spans else unit.body()

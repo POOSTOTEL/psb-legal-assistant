@@ -75,3 +75,29 @@ def test_law_labels(assistant):
         match = POINT_RE.match(first_line)
         if match:
             assert f"п. {match.group(1)}" in chunk.label, (doc.title, chunk.label)
+
+
+def test_truncated_answer_is_retried():
+    from la_config import load_settings
+    from la_llm import ApiClient
+
+    replies = [
+        {"choices": [{"message": {"content": "Да, договор можно подписать без"}, "finish_reason": "length"}]},
+        {"choices": [{"message": {"content": "Да. Договор можно подписать."}, "finish_reason": "stop"}]},
+    ]
+    client = ApiClient(load_settings())
+    client._post = lambda path, key, payload: replies.pop(0)
+    assert client.chat([{"role": "user", "content": "?"}]) == "Да. Договор можно подписать."
+    assert not replies
+
+
+def test_bad_embeddings_fall_back_to_bm25(assistant):
+    from la_search import HybridIndex
+
+    class Client:
+        def embed(self, texts, batch=32):
+            return [0.1] * len(texts)
+
+    index = HybridIndex(assistant.documents, assistant.chunks)
+    assert index.build_embeddings(Client(), "model", "http://bad") is False
+    assert index.vectors is None

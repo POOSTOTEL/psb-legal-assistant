@@ -22,6 +22,19 @@ ENDINGS = sorted({
     "а", "я", "ы", "и", "у", "ю", "е", "о", "ь",
 }, key=len, reverse=True)
 
+# В вопросах пишут сокращения, а в текстах законов они раскрыты (и наоборот)
+ABBREVIATIONS = {
+    "ндс": "налог на добавленную стоимость",
+    "ндфл": "налог на доходы физических лиц",
+    "мрот": "минимальный размер оплаты труда",
+    "тк": "трудовой кодекс",
+    "нк": "налоговый кодекс",
+    "коап": "кодекс об административных правонарушениях",
+    "пдн": "персональные данные",
+    "сэд": "система электронного документооборота",
+    "ип": "индивидуальный предприниматель",
+}
+
 MIN_STEM = 4
 MAX_STEM = 6
 
@@ -29,6 +42,11 @@ MAX_STEM = 6
 def normalize(text: str) -> str:
     # NFC нужен из-за имен файлов в архиве: там "й" записана двумя символами
     return unicodedata.normalize("NFC", text).lower().replace("ё", "е")
+
+
+def expand_abbreviations(text: str) -> str:
+    extra = [full for short, full in ABBREVIATIONS.items() if short in TOKEN_RE.findall(normalize(text))]
+    return f"{text} {' '.join(extra)}" if extra else text
 
 
 def stem(token: str) -> str:
