@@ -9,3 +9,4 @@ dist
 tests
 docs
 submission.csv
+**/.env.local

@@ -69,6 +69,26 @@ npm --prefix frontend run dev
 В IDEA нужно пометить `submission` и `backend` как Sources Root, иначе импорты `la_*`
 подчеркиваются.
 
+Бэкенд для работы над фронтендом проще всего поднять скриптом (Windows, нужен Docker Desktop):
+
+```
+.\scripts\dev_backend.ps1          # с моделью, ключ из .env
+.\scripts\dev_backend.ps1 -Mock    # без ключей, вместо модели заглушка
+.\scripts\dev_backend.ps1 -Pull    # сначала git pull
+.\scripts\dev_backend.ps1 -Stop
+```
+
+Скрипт собирает образ, монтирует в контейнер `submission`, `backend` и `data` и ждет, пока
+ответит http://localhost:8000/api/health. После `git pull` пересобирать ничего не нужно:
+сервер сам перезапускается при изменении кода. В режиме `-Mock` ответы бессмысленные, но
+источники и подсветка работают, для верстки этого хватает. Если PowerShell не дает запустить
+скрипт: `powershell -ExecutionPolicy Bypass -File scripts\dev_backend.ps1 -Mock`.
+
+То же без скрипта: `docker compose -f compose.yaml -f compose.dev.yaml up --build -d`
+(для заглушки добавить `-f compose.mock.yaml`). Порт 8000 слушает на всех интерфейсах, так что
+бэкенд виден и с других машин в той же сети; для фронтенда на другой машине адрес задается
+в `frontend/.env.local`: `API_TARGET=http://<ip>:8000`.
+
 Скрипты:
 
 - `scripts/build_submission.py` - собирает `dist/submission.zip` и проверяет зависимости;

@@ -1,0 +1,15 @@
+# Для разработки: код бэкенда и ядра монтируется в контейнер, uvicorn перезапускается
+# при изменениях. Запуск:
+#   docker compose -f compose.yaml -f compose.dev.yaml up --build -d
+services:
+  app:
+    volumes:
+      - ./submission:/app/submission
+      - ./backend:/app/backend
+      - ./data:/app/data
+    command: >
+      python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
+      --reload --reload-dir backend --reload-dir submission
+    environment:
+      # без этого на Windows изменения файлов в смонтированной папке не замечаются
+      WATCHFILES_FORCE_POLLING: "true"

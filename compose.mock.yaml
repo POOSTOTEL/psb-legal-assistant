@@ -1,0 +1,18 @@
+# Бэкенд без ключей: вместо настоящей модели отвечает заглушка scripts/mock_llm.py.
+# Удобно для работы над интерфейсом. Подключается третьим файлом:
+#   docker compose -f compose.yaml -f compose.dev.yaml -f compose.mock.yaml up --build -d
+services:
+  mock:
+    build: .
+    volumes:
+      - ./scripts:/app/scripts
+    command: python -m uvicorn mock_llm:app --app-dir scripts --host 0.0.0.0 --port 8001
+    restart: unless-stopped
+
+  app:
+    depends_on:
+      - mock
+    environment:
+      LLM_BASE_URL: http://mock:8001
+      LLM_API_KEY: mock
+      LLM_MODEL: mock

@@ -10,3 +10,4 @@ submission.csv
 submission/la_index_*.npy
 .idea/
 *.iml
+.env.local
