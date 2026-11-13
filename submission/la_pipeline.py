@@ -19,7 +19,8 @@ from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DIALOG_TEMPLAT
                         FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
                         UNVERIFIED_ANSWER, USER_TEMPLATE)
 from la_search import HybridIndex
-from la_text import expand_abbreviations, tokenize
+from la_terms import expand_query
+from la_text import tokenize
 
 MAX_ANSWER_CHARS = 10_000   # ограничение платформы
 CANDIDATES = 24
@@ -42,6 +43,11 @@ NUMBER = r"\d+(?:\.\d+)?"
 ARTICLE_REF_RE = re.compile(
     r"(?:ст\.|стать\w*)\s*((?:" + NUMBER + r"(?:\s*(?:,|и)\s*)?)+)", re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
+MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
+SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
+# так начинаются сведения, о которых не спрашивали; судья видит только эталон и снижает за них балл
+EXTRA_STARTS = ("дополнительно", "кроме того", "обратите внимание", "отмечу", "также отмечу",
+                "для справки", "примечание", "к сведению", "справочно")
 CLAUSE_NO = r"\d{1,2}(?:\.\d{1,2}){1,3}"
 # "п. 3.1", "пп. 3.1, 3.2 и 3.4", "пунктом 6.2"
 CLAUSE_REF_RE = re.compile(
@@ -110,6 +116,14 @@ def parse_dialog(text: str) -> list[dict]:
     return messages
 
 
+def tidy(text: str) -> str:
+    """Убирает разметку и предложения-довески, которых в ответе быть не должно."""
+    text = MARKUP_RE.sub("", text)
+    sentences = SENTENCE_END_RE.split(" ".join(text.split()))
+    kept = [s for s in sentences if not s.lower().startswith(EXTRA_STARTS)]
+    return " ".join(kept or sentences)
+
+
 def one_line(text: str) -> str:
     return " ".join(text.split())[:MAX_ANSWER_CHARS]
 
@@ -118,14 +132,14 @@ def split_answer(raw: str, units_count: int) -> tuple[str, list[int]]:
     """Отделяет служебную строку "ФРАГМЕНТЫ: 1, 3" от текста ответа."""
     marks = list(FRAGMENTS_RE.finditer(raw))
     if not marks:
-        return raw.strip(), []
+        return tidy(raw), []
     last = marks[-1]
     refs = []
     for number in re.findall(r"\d+", raw[last.end():]):
         ref = int(number)
         if 1 <= ref <= units_count and ref not in refs:
             refs.append(ref)
-    return raw[:last.start()].strip(), refs
+    return tidy(raw[:last.start()]), refs
 
 
 def similar_lines(doc: Document, answer_tokens: set, limit: int = 2) -> list[tuple[int, int]]:
@@ -212,7 +226,7 @@ class Assistant:
         question = messages[-1]["content"]
         history = " ".join(m["content"] for m in messages[:-1])
         # последняя реплика важнее истории, поэтому она в запросе дважды
-        query = expand_abbreviations(f"{question} {question} {history}".strip())
+        query = expand_query(f"{question} {question} {history}".strip())
         client = self.client if self.embeddings_ready else None
         hits = self.index.search(query, CANDIDATES, client)
         # вопрос впереди: при обрезке длинной истории он не должен потеряться

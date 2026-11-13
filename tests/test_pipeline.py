@@ -184,3 +184,23 @@ def test_abbreviation_finds_law(assistant):
     question = "В договоре с Альфа-Трейд цена включает НДС 20%. Это соответствует Налоговому кодексу?"
     units = assistant.retrieve([{"role": "user", "content": question}])
     assert "22 процента" in "".join(unit.render() for unit in units)
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("Можем заплатить Альфа-Трейдинг авансом?", "допускается предоплата"),
+    ("Сколько часов переработок можно в год?", "120 часов в год"),
+    ("Какой депозит мы вносили за склад?", "обеспечительный платёж"),
+    ("Кто в юротделе смотрит договор с нерезидентом?", "иностранными контрагентами"),
+])
+def test_colloquial_words(assistant, question, expected):
+    units = assistant.retrieve([{"role": "user", "content": question}])
+    assert expected in "".join(unit.render() for unit in units)
+
+
+def test_tidy():
+    from la_pipeline import tidy
+
+    raw = ("**Да.** Арендная плата 450 000 рублей (п. 3.1). Дополнительно: пени 0,1% (п. 5.1). "
+           "Вносится до 5-го числа (п. 3.2).")
+    assert tidy(raw) == "Да. Арендная плата 450 000 рублей (п. 3.1). Вносится до 5-го числа (п. 3.2)."
+    assert tidy("Кроме того, ничего.") == "Кроме того, ничего."
