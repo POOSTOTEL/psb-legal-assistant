@@ -79,12 +79,13 @@ def load_settings() -> Settings:
         emb_model=env("EMB_MODEL", "baai/bge-m3"),
         reranker_model=env("RERANKER_MODEL", "cohere/rerank-5-fast"),
         temperature=env_float("TEMPERATURE", 0.0),
-        max_tokens=max(256, env_int("MAX_TOKENS", 1024)),
+        # часть лимита уходит на рассуждение модели, при меньшем значении ответы обрываются
+        max_tokens=max(2048, env_int("MAX_TOKENS", 2048)),
         max_workers=max(1, env_int("MAX_WORKERS", 4)),
         use_embeddings=env_flag("LA_USE_EMBEDDINGS", True),
         use_reranker=env_flag("LA_USE_RERANKER", True),
         self_check=env_flag("LA_SELF_CHECK", False),
-        votes=max(1, env_int("LA_VOTES", 1)),
+        votes=max(1, env_int("LA_VOTES", 3)),
         max_units=max(1, env_int("LA_MAX_UNITS", 5)),
         context_chars=env_int("LA_CONTEXT_CHARS", 30000),
         # лимит платформы 20 минут, оставляем запас на запись файла

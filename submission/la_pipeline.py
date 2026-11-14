@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 from la_config import Settings, load_settings
 from la_check import ARTICLE_REF_RE, CLAUSE_NO, CLAUSE_REF_RE, NUMBER, unsupported_refs
 from la_dates import date_hints
-from la_kb import (CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
+from la_kb import (CLAUSE_RE, CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
                    iter_lines, load_documents, outline)
 from la_llm import ApiClient
 from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DATES_TEMPLATE, DIALOG_TEMPLATE,
+                        LINKS_TEMPLATE,
                         FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
                         USER_TEMPLATE)
 from la_search import HybridIndex
@@ -42,14 +43,11 @@ TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Ass
                      re.IGNORECASE | re.MULTILINE)
 FRAGMENTS_RE = re.compile(r"\**ФРАГМЕНТЫ\**\s*:", re.IGNORECASE)
 REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", re.IGNORECASE | re.DOTALL)
-TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа|справка_о_датах)\s*>",
+TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа|справка_о_датах|"
+                    r"связи_документов)\s*>",
                     re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
-SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
-# так начинаются сведения, о которых не спрашивали; судья видит только эталон и снижает за них балл
-EXTRA_STARTS = ("дополнительно", "кроме того", "обратите внимание", "отмечу", "также отмечу",
-                "для справки", "примечание", "к сведению", "справочно")
 
 REFUSAL_RE = re.compile(r"в базе знаний нет|нет в базе|ответить по документам нельзя|"
                         r"не могу ответить|не отвечаю на", re.IGNORECASE)
@@ -66,6 +64,7 @@ class ContextUnit:
     label: str
     whole: bool
     text: str | None = None   # для обзора статьи, который не является срезом документа
+    found: bool = True        # False у документов компании, которые поиск не нашел
 
     def body(self) -> str:
         if self.text is not None:
@@ -118,13 +117,8 @@ def parse_dialog(text: str) -> list[dict]:
 
 
 def tidy(text: str) -> str:
-    """Убирает разметку и предложения-довески, которых в ответе быть не должно."""
-    text = MARKUP_RE.sub("", text)
-    sentences = SENTENCE_END_RE.split(" ".join(text.split()))
-    # "Дополнительно: ..." убираем, а "Дополнительное соглашение ..." должно остаться
-    kept = [s for s in sentences
-            if not re.match(r"(?:" + "|".join(EXTRA_STARTS) + r")(?![а-яё])", s.lower())]
-    return " ".join(kept or sentences)
+    """Убирает разметку: судье и интерфейсу нужен обычный текст."""
+    return " ".join(MARKUP_RE.sub("", text).split())
 
 
 def answer_facts(text: str) -> set:
@@ -141,8 +135,8 @@ def polarity(text: str) -> str:
 def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
     """Номер ответа, который лучше всего согласуется с остальными.
 
-    Модель иногда ошибается случайно: отказывает, хотя ответ есть, или приводит число,
-    которого нет в других ее же ответах. Такой вариант проигрывает согласованным.
+    Модель иногда ошибается случайно: отказывает, хотя ответ есть, отвечает "да" вместо
+    "нет" или называет другое число. Такой вариант проигрывает согласованным.
     flaws - число ссылок каждого ответа, которых нет в контексте: такой ответ хуже любого.
     При равенстве остается первый ответ, новый текст здесь не появляется.
     """
@@ -160,11 +154,30 @@ def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
     facts = [answer_facts(text) for text in texts]
 
     def agreement(i):
+        # сколько фактов ответа повторяется в других. Факт, которого у других нет, не штрафуем:
+        # это может быть нужное уточнение, а не ошибка
         others = set().union(*(facts[j] for j in range(len(texts)) if j != i))
-        return len(facts[i] & others) - 2 * len(facts[i] - others)
+        return len(facts[i] & others)
 
     flaws = flaws or [0] * len(texts)
     return max(pool, key=lambda i: (-flaws[i], agreement(i), -i))
+
+
+def document_links(documents) -> str:
+    """Строки писем, записок и допсоглашений, которые ссылаются на пункт другого документа.
+
+    Модель часто отвечает по пункту регламента или договора и не замечает, что письмо его
+    дополняет, а допсоглашение меняет. Такие связи показываем ей отдельным блоком.
+    """
+    links = []
+    for doc in documents:
+        lines = [line for _, line in iter_lines(doc.safe_text())]
+        if doc.is_law or any(CLAUSE_RE.match(line) for line in lines):
+            continue   # у договора и регламента ссылки ведут на собственные пункты
+        for line in lines:
+            if CLAUSE_REF_RE.search(line):
+                links.append(f'- "{doc.title}": "{line.strip()[:300]}"')
+    return "\n".join(links)
 
 
 def one_line(text: str) -> str:
@@ -366,6 +379,17 @@ class Assistant:
             else:
                 # целиком только документ с самого верха выдачи
                 groups += add_chunk(index, whole_allowed=not pinned and groups == 0)
+
+        # Документов компании мало, и они короткие, поэтому остальные тоже отдаем модели:
+        # письмо может дополнять регламент, а допсоглашение менять договор, даже если
+        # поиск по вопросу их не нашел
+        found = len(units)
+        for doc in self.documents:
+            if not doc.is_law and len(doc.text) <= FULL_DOC_CHARS and doc.id not in whole_docs:
+                add(doc, 0, len(doc.text), "", True, limit=float("inf"))
+                whole_docs.add(doc.id)
+        for unit in units[found:]:
+            unit.found = False
         return units
 
     def answer(self, messages: list[dict]) -> Result:
@@ -394,6 +418,9 @@ class Assistant:
         hints = (date_hints(question, [unit.doc for unit in units if unit.whole])
                  or date_hints(history, [unit.doc for unit in units if unit.whole]))
         dates = DATES_TEMPLATE.format(hints=hints) if hints else ""
+        links = document_links([unit.doc for unit in units if unit.whole])
+        if links:
+            dates += LINKS_TEMPLATE.format(links=links)
 
         prompt = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -509,6 +536,8 @@ class Assistant:
         result = []
         for unit in units:
             cited = unit.ref in refs
+            if not cited and not unit.found:
+                continue
             spans = clause_spans.get(unit.ref, [])
             if cited and unit.whole and not spans:
                 # в ответе нет номера пункта (например, "ТК РФ, ст. 70"): ищем похожие абзацы
