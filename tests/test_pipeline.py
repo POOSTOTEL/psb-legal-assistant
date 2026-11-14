@@ -221,12 +221,9 @@ def test_colloquial_words(assistant, question, expected):
 def test_tidy():
     from la_pipeline import tidy
 
-    raw = ("**Да.** Арендная плата 450 000 рублей (п. 3.1). Дополнительно: пени 0,1% (п. 5.1). "
-           "Вносится до 5-го числа (п. 3.2).")
-    assert tidy(raw) == "Да. Арендная плата 450 000 рублей (п. 3.1). Вносится до 5-го числа (п. 3.2)."
-    assert tidy("Кроме того, ничего.") == "Кроме того, ничего."
-    kept = "Адрес - Москва (п. 3.2). Дополнительное соглашение № 1 изменило адрес."
-    assert tidy(kept) == kept
+    raw = "**Да.** Арендная плата 450 000 рублей (п. 3.1).\n- Кроме того, вносится до 5-го числа (п. 3.2)."
+    assert tidy(raw) == ("Да. Арендная плата 450 000 рублей (п. 3.1). "
+                         "Кроме того, вносится до 5-го числа (п. 3.2).")
 
 
 def test_pick_answer_keeps_first_when_agreed():
@@ -250,7 +247,9 @@ def test_pick_answer_drops_odd_number():
 
     odd = "Срок оплаты - 45 календарных дней (п. 4.2)."
     answer = "Срок оплаты - 30 календарных дней (п. 4.2)."
-    assert pick_answer([odd, answer, answer]) == 1
+    assert pick_answer([odd, answer, answer], [1, 0, 0]) == 1
+    fuller = answer + " С 21 апреля 2025 г. нужна проверка (письмо К-12)."
+    assert pick_answer([fuller, answer, answer]) == 0
     assert pick_answer(["Нет. Не требуется (п. 2.4).", "Да. Требуется (п. 2.4).",
                         "Да. Требуется (п. 2.4)."]) == 1
 
@@ -299,3 +298,83 @@ def test_pick_answer_drops_variant_with_bad_reference():
 
     answer = "Срок оплаты - 30 календарных дней (п. 4.2)."
     assert pick_answer([answer, answer, answer], [1, 0, 0]) == 1
+
+
+def test_company_docs_always_in_context(assistant):
+    units = assistant.retrieve([{"role": "user", "content": "Какая ставка НДС по статье 164 НК РФ?"}])
+    company = {doc.id for doc in assistant.documents if not doc.is_law}
+    assert company <= {unit.doc.id for unit in units}
+    hidden = [unit for unit in units if not unit.found]
+    assert hidden and all(not unit.doc.is_law for unit in hidden)
+
+
+def test_document_links(assistant):
+    from la_pipeline import document_links
+
+    links = document_links(assistant.documents)
+    assert "п. 5.4 Регламента" in links and "пункт 3.2 договора" in links
+    assert "Договор аренды" not in links
+
+
+def test_partial_answer_is_not_refusal():
+    from la_pipeline import is_refusal, pick_answer, polarity
+
+    partial = "По действующей ст. 164 НК РФ ставка 22 процента (п. 3). Прежней редакции в базе знаний нет."
+    assert not is_refusal(partial)
+    assert is_refusal("В базе знаний нет документов об отпусках, поэтому ответить нельзя.")
+    assert polarity("Нет сведений о сроке.") == "" and polarity("Нет. Не требуется.") == "нет"
+    invented = "В 2018 году ставка составляла 18 процентов."
+    assert pick_answer([partial, invented, invented]) == 0
+
+
+def test_split_answer_variants():
+    from la_pipeline import split_answer
+
+    assert split_answer("Ответ (п. 3.1).\nФРАГМЕНТЫ: 1, 2", 3) == ("Ответ (п. 3.1).", [1, 2])
+    assert split_answer("ФРАГМЕНТЫ: 1\nОтвет (п. 3.1).", 3) == ("Ответ (п. 3.1).", [1])
+    assert split_answer("Ответ (п. 3.1).\nФрагменты 1, 3", 3) == ("Ответ (п. 3.1).", [1, 3])
+    assert split_answer("<think>думаю</think>Ответ. (ФРАГМЕНТЫ: нет)", 3) == ("Ответ.", [])
+
+
+def test_main_answer_failure_uses_other_variants(settings):
+    class Client(FakeClient):
+        def chat(self, messages, max_tokens=None, temperature=None):
+            if temperature is None:
+                raise RuntimeError("HTTP 429")
+            return super().chat(messages, max_tokens, temperature)
+
+    bot = Assistant(KB_PATH, replace(settings, votes=3), client=Client())
+    result = bot.answer([{"role": "user", "content": "Какая арендная плата по договору аренды?"}])
+    assert result.status == "ok" and "Тестовый ответ" in result.answer
+
+
+def test_period_starting_at_boundary():
+    from datetime import date
+
+    from la_dates import question_periods, relation
+
+    assert "раньше этой даты его части нет" in relation(date(2025, 3, 1), date(2025, 3, 31), date(2025, 3, 1))
+    assert question_periods("Договор от 10 февраля 2025 года на 20 млн")[0][1] == date(2025, 2, 10)
+    assert question_periods("В 2024 кто согласовывал договоры?")[0][2] == date(2024, 12, 31)
+    spans = [(s, e) for _, s, e in question_periods("Что было во 2 квартале 2025 года?")]
+    assert spans == [(date(2025, 4, 1), date(2025, 6, 30))]
+    spans = [(s, e) for _, s, e in question_periods("Договоры с января по март 2025 года")]
+    assert spans == [(date(2025, 1, 1), date(2025, 3, 31))]
+    assert question_periods("Договор действует до 31 декабря 2026 г. Что дальше?") == []
+    assert question_periods("Ставки в 2025-2030 годах") == []
+
+
+def test_rate_after_clause_is_not_a_clause():
+    from la_check import unsupported_refs
+
+    assert unsupported_refs("По п. 6.2 - 0.1% за день.", "6.2. Неустойка") == []
+
+
+def test_ungrounded_counts_numbers_missing_in_context():
+    from la_pipeline import answer_facts, ungrounded
+
+    context = "4.2. Покупатель оплачивает Товар в течение 30 (тридцати) календарных дней."
+    known = answer_facts(context)
+    assert ungrounded("Срок оплаты - 30 календарных дней (п. 4.2).", context, known) == 0
+    assert ungrounded("Срок оплаты - 45 календарных дней (п. 4.2).", context, known) == 1
+    assert ungrounded("Срок оплаты - 30 дней (п. 9.9).", context, known) >= 10

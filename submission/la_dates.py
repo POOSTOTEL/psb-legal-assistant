@@ -13,7 +13,9 @@ from datetime import date
 
 MONTHS = ["январ", "феврал", "март", "апрел", "ма", "июн",
           "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
-NUMERIC = r"(\d{2})\.(\d{2})\.(\d{4})"
+QUARTERS = {"1": 1, "2": 2, "3": 3, "4": 4, "i": 1, "ii": 2, "iii": 3, "iv": 4,
+            "перв": 1, "втор": 2, "трет": 3, "четв": 4}
+NUMERIC = r"(\d{1,2})\.(\d{2})\.(\d{4})"
 WORDY = r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})"
 DAY = NUMERIC + "|" + WORDY
 
@@ -23,11 +25,22 @@ BOUNDARY_RE = re.compile(
     r"начиная\s+с|после|^с)\s+(?:" + DAY + ")",
     re.IGNORECASE,
 )
-CONTRACT_TAIL_RE = re.compile(r"[-/]\d{4}\b")
-DOCUMENT_DATE_RE = re.compile(r"\bот\s+(?:" + DAY + ")", re.IGNORECASE)
+CONTRACT_NO_RE = re.compile(r"\b[А-ЯA-Zа-яa-z]{1,3}-\d{1,4}[-/]\d{2,4}\b")
+# "письмо от 15.04.2025", "ред. от 01.03.2025" - это дата документа, а не события
+DOCUMENT_DATE_RE = re.compile(
+    r"(?:письм\w*|приказ\w*|записк\w*|ред\w*\.?|соглашени\w*|регламент\w*|№\s*\S+|[А-ЯA-Z]{1,3}-\d+)"
+    r"[^.?!\n]{0,30}?\bот\s+(?:" + DAY + ")",
+    re.IGNORECASE,
+)
+# срок действия ("действует до 31 декабря 2026 г.") тоже не дата события
+LIMIT_DATE_RE = re.compile(r"\b(?:до|действу\w+\s+с)\s+(?:" + DAY + ")", re.IGNORECASE)
+DAY_RANGE_RE = re.compile(r"\bс\s+(?:" + DAY + r")\s+по\s+(?:" + DAY + ")", re.IGNORECASE)
+MONTH_RANGE_RE = re.compile(r"\bс\s+([а-яё]+)\s+по\s+([а-яё]+)\s+(20\d{2})", re.IGNORECASE)
+QUARTER_RE = re.compile(r"\b(\d|[ivx]{1,3}|[а-яё]+)\s*(?:-?(?:м|й|го|ом)\s+)?квартал\w*\s+(20\d{2})",
+                        re.IGNORECASE)
 DAY_RE = re.compile(DAY, re.IGNORECASE)
 MONTH_RE = re.compile(r"\b([а-яё]+)\s+(20\d{2})\b", re.IGNORECASE)
-YEAR_RE = re.compile(r"(?<![\d.])(20\d{2})\s*(?:г\b|год)", re.IGNORECASE)
+YEAR_RE = re.compile(r"(?<![\d./-])(20\d{2})(?![\d./]|\s*-\s*\d)", re.IGNORECASE)
 MAX_PERIODS = 2
 MAX_LINE = 220
 
@@ -47,8 +60,12 @@ def make_day(groups):
             return date(int(groups[2]), int(groups[1]), int(groups[0]))
         month = month_number(groups[4])
         return date(int(groups[5]), month, int(groups[3])) if month else None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
+
+
+def month_span(year: int, first: int, last: int) -> tuple[date, date]:
+    return date(year, first, 1), date(year, last, calendar.monthrange(year, last)[1])
 
 
 def document_boundaries(text: str) -> list[tuple[date, str]]:
@@ -64,15 +81,34 @@ def document_boundaries(text: str) -> list[tuple[date, str]]:
 
 
 def question_periods(text: str) -> list[tuple[str, date, date]]:
-    """Даты события из вопроса: день, месяц или год, каждый как отрезок времени."""
-    text = CONTRACT_TAIL_RE.sub(" ", text)      # год в номере договора не дата события
-    text = DOCUMENT_DATE_RE.sub(" ", text)      # "письмо от 15.04.2025" тоже
+    """Даты события из вопроса: день, месяц, квартал или год, каждый как отрезок времени."""
+    text = CONTRACT_NO_RE.sub(" ", text)      # год в номере договора не дата события
     periods = []
 
     def cut(match):
         nonlocal text
         text = text[:match.start()] + " " * (match.end() - match.start()) + text[match.end():]
 
+    for pattern in (DOCUMENT_DATE_RE, LIMIT_DATE_RE):
+        for match in list(pattern.finditer(text)):
+            cut(match)
+
+    for match in list(DAY_RANGE_RE.finditer(text)):
+        groups = match.groups()
+        first, last = make_day(groups[:6]), make_day(groups[6:])
+        if first and last and first <= last:
+            periods.append((match.group(0), first, last))
+            cut(match)
+    for match in list(MONTH_RANGE_RE.finditer(text)):
+        first, last = month_number(match.group(1)), month_number(match.group(2))
+        if first and last and first <= last:
+            periods.append((match.group(0), *month_span(int(match.group(3)), first, last)))
+            cut(match)
+    for match in list(QUARTER_RE.finditer(text)):
+        quarter = QUARTERS.get(match.group(1).lower()[:4]) or QUARTERS.get(match.group(1).lower())
+        if quarter:
+            periods.append((match.group(0), *month_span(int(match.group(2)), quarter * 3 - 2, quarter * 3)))
+            cut(match)
     for match in list(DAY_RE.finditer(text)):
         day = make_day(match.groups())
         if day:
@@ -81,9 +117,7 @@ def question_periods(text: str) -> list[tuple[str, date, date]]:
     for match in list(MONTH_RE.finditer(text)):
         month = month_number(match.group(1))
         if month:
-            year = int(match.group(2))
-            last = calendar.monthrange(year, month)[1]
-            periods.append((match.group(0), date(year, month, 1), date(year, month, last)))
+            periods.append((match.group(0), *month_span(int(match.group(2)), month, month)))
             cut(match)
     for match in YEAR_RE.finditer(text):
         year = int(match.group(1))
@@ -99,6 +133,8 @@ def relation(start: date, end: date, boundary: date) -> str:
         return f"позже {stamp}"
     if start == end:
         return f"совпадает с {stamp}"
+    if start == boundary:
+        return f"период начинается {stamp}, раньше этой даты его части нет"
     return f"период включает {stamp}: часть его раньше этой даты, часть позже"
 
 

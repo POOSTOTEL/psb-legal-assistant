@@ -69,6 +69,7 @@ class Settings:
 
 def load_settings() -> Settings:
     llm_key = env_first("LLM_API_KEY", "OPENAI_API_KEY")
+    temperature = env_float("TEMPERATURE", 0.0)
     return Settings(
         api_base=env_first("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL").rstrip("/"),
         llm_key=llm_key,
@@ -78,10 +79,10 @@ def load_settings() -> Settings:
                             default="deepseek/deepseek-v4.1-flash"),
         emb_model=env("EMB_MODEL", "baai/bge-m3"),
         reranker_model=env("RERANKER_MODEL", "cohere/rerank-5-fast"),
-        temperature=env_float("TEMPERATURE", 0.0),
+        temperature=temperature if 0 <= temperature <= 2 else 0.0,
         # часть лимита уходит на рассуждение модели, при меньшем значении ответы обрываются
-        max_tokens=max(2048, env_int("MAX_TOKENS", 2048)),
-        max_workers=max(1, env_int("MAX_WORKERS", 4)),
+        max_tokens=min(8192, max(2048, env_int("MAX_TOKENS", 2048))),
+        max_workers=min(16, max(1, env_int("MAX_WORKERS", 8))),
         use_embeddings=env_flag("LA_USE_EMBEDDINGS", True),
         use_reranker=env_flag("LA_USE_RERANKER", True),
         self_check=env_flag("LA_SELF_CHECK", False),

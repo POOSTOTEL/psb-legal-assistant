@@ -38,6 +38,7 @@ INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчита�
 SNIPPET_CHARS = 400
 VOTE_TEMPERATURES = (0.5, 0.8)   # дополнительные ответы для сравнения с основным
 VOTE_MIN_SEC = 120               # когда времени прогона осталось меньше, отвечаем один раз
+VOTE_WAIT_SEC = 20               # сколько ждем дополнительные ответы после основного
 
 TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Assistant)\s*:\s*",
                      re.IGNORECASE | re.MULTILINE)
@@ -51,7 +52,13 @@ MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
 
 REFUSAL_RE = re.compile(r"в базе знаний нет|нет в базе|ответить по документам нельзя|"
                         r"не могу ответить|не отвечаю на", re.IGNORECASE)
-POLARITY_RE = re.compile(r"\s*(да|нет)\b", re.IGNORECASE)
+POLARITY_RE = re.compile(r"\s*(да|нет)[.,!:]", re.IGNORECASE)
+# строка с номерами фрагментов: "ФРАГМЕНТЫ: 1, 3", "Фрагменты 1, 3", "(ФРАГМЕНТ: нет)"
+FRAGMENT_LINE_RE = re.compile(
+    r"\(?\**(?:использованн\w+\s+)?фрагмент\w*\**\s*:\s*\**((?:\d+[\s,и]*)+|нет)\.?\)?"
+    r"|^\W*фрагмент\w*\s+((?:\d+[\s,и]*)+)\.?\s*$",
+    re.IGNORECASE | re.MULTILINE)
+THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 FACT_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -132,35 +139,45 @@ def polarity(text: str) -> str:
     return match.group(1).lower() if match else ""
 
 
+def is_refusal(text: str) -> bool:
+    """Отказ отвечать. Частичный ответ с оговоркой "прежней редакции в базе нет" не отказ."""
+    first = re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])", text, maxsplit=1)[0]
+    return bool(REFUSAL_RE.search(first))
+
+
 def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
     """Номер ответа, который лучше всего согласуется с остальными.
 
     Модель иногда ошибается случайно: отказывает, хотя ответ есть, отвечает "да" вместо
     "нет" или называет другое число. Такой вариант проигрывает согласованным.
-    flaws - число ссылок каждого ответа, которых нет в контексте: такой ответ хуже любого.
+    flaws - сколько ссылок и чисел каждого ответа не подтверждено контекстом.
     При равенстве остается первый ответ, новый текст здесь не появляется.
     """
-    if len(texts) < 3:
+    if len(texts) < 2:
         return 0
-    refusals = [bool(REFUSAL_RE.search(text[:200])) for text in texts]
+    refusals = [is_refusal(text) for text in texts]
     majority = sum(refusals) * 2 > len(texts)
     pool = [i for i in range(len(texts)) if refusals[i] == majority]
 
     signs = [polarity(texts[i]) for i in pool]
     if "да" in signs and "нет" in signs:
-        keep = max(("да", "нет"), key=lambda sign: (signs.count(sign), sign == signs[0]))
+        first = next(sign for sign in signs if sign)
+        keep = max(("да", "нет"), key=lambda sign: (signs.count(sign), sign == first))
         pool = [i for i, sign in zip(pool, signs) if sign in (keep, "")]
 
-    facts = [answer_facts(text) for text in texts]
-
-    def agreement(i):
-        # сколько фактов ответа повторяется в других. Факт, которого у других нет, не штрафуем:
-        # это может быть нужное уточнение, а не ошибка
-        others = set().union(*(facts[j] for j in range(len(texts)) if j != i))
-        return len(facts[i] & others)
-
+    # среди оставшихся берем ответ, у которого меньше всего неподтвержденных чисел и ссылок
     flaws = flaws or [0] * len(texts)
-    return max(pool, key=lambda i: (-flaws[i], agreement(i), -i))
+    return min(pool, key=lambda i: (flaws[i], i))
+
+
+def ungrounded(text: str, reference: str, known: set) -> int:
+    """Сколько ссылок и чисел ответа не найдено в контексте и вопросе.
+
+    Число может быть законным результатом расчета, поэтому ответ за это не бракуется:
+    счет нужен только чтобы выбрать из нескольких вариантов более подтвержденный.
+    """
+    numbers = {fact for fact in answer_facts(text) if len(fact) > 1}
+    return 10 * len(unsupported_refs(text, reference)) + len(numbers - known)
 
 
 def document_links(documents) -> str:
@@ -186,16 +203,14 @@ def one_line(text: str) -> str:
 
 def split_answer(raw: str, units_count: int) -> tuple[str, list[int]]:
     """Отделяет служебную строку "ФРАГМЕНТЫ: 1, 3" от текста ответа."""
-    marks = list(FRAGMENTS_RE.finditer(raw))
-    if not marks:
-        return tidy(raw), []
-    last = marks[-1]
+    raw = THINK_RE.sub("", raw)
     refs = []
-    for number in re.findall(r"\d+", raw[last.end():]):
-        ref = int(number)
-        if 1 <= ref <= units_count and ref not in refs:
-            refs.append(ref)
-    return tidy(raw[:last.start()]), refs
+    for match in FRAGMENT_LINE_RE.finditer(raw):
+        for number in re.findall(r"\d+", match.group(0)):
+            ref = int(number)
+            if 1 <= ref <= units_count and ref not in refs:
+                refs.append(ref)
+    return tidy(FRAGMENT_LINE_RE.sub(" ", raw)), refs
 
 
 def similar_lines(doc: Document, answer_tokens: set, limit: int = 2) -> list[tuple[int, int]]:
@@ -243,6 +258,7 @@ class Assistant:
         self.docs = {doc.id: doc for doc in self.documents}
         self.chunks = build_chunks(self.documents)
         self.index = HybridIndex(self.documents, self.chunks)
+        self.hurry = False   # solution.py включает, когда прогон не укладывается в срок
         if self.client.available and self.s.use_embeddings:
             self.build_embeddings()
         print(f"[assistant] документов: {len(self.documents)}, фрагментов: {len(self.chunks)}, "
@@ -414,9 +430,10 @@ class Assistant:
         history = TAG_RE.sub("", history)
         question = TAG_RE.sub("", messages[-1]["content"])
         dialog = DIALOG_TEMPLATE.format(history=history) if history else ""
-        # дата события обычно в последней реплике, реже в предыдущих
-        hints = (date_hints(question, [unit.doc for unit in units if unit.whole])
-                 or date_hints(history, [unit.doc for unit in units if unit.whole]))
+        # дата события обычно в последней реплике, реже в предыдущих; реплики ассистента
+        # не смотрим: в них даты из документов, а не события
+        asked = " ".join(m["content"] for m in reversed(messages) if m["role"] == "user")
+        hints = date_hints(TAG_RE.sub("", asked), [unit.doc for unit in units if unit.whole])
         dates = DATES_TEMPLATE.format(hints=hints) if hints else ""
         links = document_links([unit.doc for unit in units if unit.whole])
         if links:
@@ -457,21 +474,34 @@ class Assistant:
     def generate(self, prompt: list[dict], units_count: int, reference: str) -> str:
         """Ответ модели. Если хватает времени, берется лучший из нескольких вариантов."""
         time_left = getattr(self.client, "time_left", None)
-        if self.s.votes < 2 or (time_left and time_left() < VOTE_MIN_SEC):
+        if self.s.votes < 2 or self.hurry or (time_left and time_left() < VOTE_MIN_SEC):
             return self.client.chat(prompt)
 
         temperatures = VOTE_TEMPERATURES[:self.s.votes - 1]
-        with ThreadPoolExecutor(max_workers=len(temperatures)) as pool:
-            extra = [pool.submit(self.client.chat, prompt, None, t) for t in temperatures]
-            variants = [self.client.chat(prompt)]
-            for future in extra:
-                try:
-                    variants.append(future.result())
-                except Exception as exc:
-                    print(f"[assistant] дополнительный ответ не получен: {exc}", file=sys.stderr)
+        pool = ThreadPoolExecutor(max_workers=len(temperatures))
+        extra = [pool.submit(self.client.chat, prompt, None, t) for t in temperatures]
+        pool.shutdown(wait=False)
+        started = time.time()
+        variants = []
+        try:
+            variants.append(self.client.chat(prompt))
+        except Exception as exc:
+            # основной ответ не получен, но дополнительные могут дойти
+            print(f"[assistant] основной ответ не получен: {exc}", file=sys.stderr)
+        # дополнительные ответы ждем недолго: зависший запрос не должен держать вопрос
+        wait_until = time.time() + max(VOTE_WAIT_SEC, 1.5 * (time.time() - started))
+        for future in extra:
+            try:
+                variants.append(future.result(timeout=max(1, wait_until - time.time())))
+            except Exception as exc:
+                print(f"[assistant] дополнительный ответ не получен: {type(exc).__name__} {exc}",
+                      file=sys.stderr)
+        if not variants:
+            raise RuntimeError("модель не ответила ни разу")
 
         texts = [split_answer(raw, units_count)[0] for raw in variants]
-        best = pick_answer(texts, [len(unsupported_refs(text, reference)) for text in texts])
+        known = answer_facts(reference)
+        best = pick_answer(texts, [ungrounded(text, reference, known) for text in texts])
         if best:
             print(f"[assistant] основной ответ расходится с остальными, взят вариант {best + 1}",
                   file=sys.stderr)

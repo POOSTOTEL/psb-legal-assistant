@@ -47,8 +47,13 @@ def unsupported_refs(answer: str, reference: str) -> list[str]:
     reference = reference.replace("\xa0", " ").lower()
     missing = []
 
-    for group in CLAUSE_REF_RE.findall(answer):
-        for number in re.findall(CLAUSE_NO, group):
+    for match in CLAUSE_REF_RE.finditer(answer):
+        for found in re.finditer(CLAUSE_NO, match.group(1)):
+            number = found.group(0)
+            # "по п. 6.2 - 0.1% за день": второе число не пункт, а ставка
+            tail = answer[match.start(1) + found.end():][:12].lstrip()
+            if tail.startswith(("%", "процент")):
+                continue
             # 3.1 не должен находиться внутри 13.11 или 3.15
             if not re.search(r"(?<![\d.])" + re.escape(number) + r"(?!\.?\d)", reference):
                 missing.append(f"п. {number}")

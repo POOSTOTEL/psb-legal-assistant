@@ -81,16 +81,39 @@ def test_truncated_answer():
     from la_config import load_settings
     from la_llm import ApiClient
 
-    replies = [
-        {"choices": [{"message": {"content": "Да, договор можно подписать без"}, "finish_reason": "length"}]},
-        {"choices": [{"message": {"content": "Да. Договор можно подписать."}, "finish_reason": "stop"}]},
-    ]
+    full = "По договору аренды арендная плата составляет 450 000 рублей в месяц, включая НДС (п. 3.1), "            "и вносится не позднее 5-го числа текущего месяца (п. 3.2)."
+
+    def reply(content, reason):
+        return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
+
     client = ApiClient(load_settings())
-    client._post = lambda path, key, payload: replies.pop(0)
-    # непустой оборванный ответ не перезапрашиваем, только срезаем незаконченное предложение
-    replies[0]["choices"][0]["message"]["content"] = "Да. Договор можно подписать без"
-    assert client.chat([{"role": "user", "content": "?"}]) == "Да."
-    assert len(replies) == 1
+    limits = []
+
+    def post(path, key, payload, retries=3, timeout=60):
+        limits.append(payload["max_tokens"])
+        return replies.pop(0)
+
+    client._post = post
+    # оборванный ответ запрашиваем еще раз с удвоенным лимитом
+    replies = [reply("По действующему Регламенту согласования догов", "length"), reply(full, "stop")]
+    assert client.chat([{"role": "user", "content": "?"}]) == full
+    assert limits[1] == 2 * limits[0]
+
+    # пустой ответ без обрыва тоже повторяем
+    replies = [reply("", "stop"), {"error": "overloaded"}, reply(full, "stop")]
+    assert client.chat([{"role": "user", "content": "?"}]) == full
+
+    # если оборваны все попытки, отдаем законченную часть самого длинного ответа
+    replies = [reply("", "length"), reply(full + " Коммунальные платежи опла", "length"), reply("", "length")]
+    assert client.chat([{"role": "user", "content": "?"}]) == full
+
+
+def test_drop_unfinished_sentence_keeps_abbreviations():
+    from la_llm import drop_unfinished_sentence
+
+    text = "Плата 450 000 рублей (п. 3.1). Неустойка 0,1% (п. 7.2). По ст. 164 НК став"
+    assert drop_unfinished_sentence(text) == "Плата 450 000 рублей (п. 3.1). Неустойка 0,1% (п. 7.2)."
+    assert drop_unfinished_sentence("Вносится до 5-го числа (п. 3.2).") == "Вносится до 5-го числа (п. 3.2)."
 
 
 def test_bad_embeddings_fall_back_to_bm25(assistant):

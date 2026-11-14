@@ -113,18 +113,20 @@ class HybridIndex:
         scores = self.bm25.scores(tokenize(query))
         rankings = [[int(i) for i in np.argsort(-scores)[:top * 2] if scores[i] > 0]]
 
-        if self.vectors is not None and client is not None:
+        vectors = self.vectors   # другой поток может отключить векторы, пока идет запрос
+        if vectors is not None and client is not None:
+            embed = getattr(client, "embed_query", None) or (lambda text: client.embed([text]))
             try:
-                q = as_matrix(client.embed([query[:EMBED_TEXT_CHARS]]), 1)
+                q = as_matrix(embed(query[:EMBED_TEXT_CHARS]), 1)
             except Exception as exc:
                 print(f"[search] не получили эмбеддинг запроса ({exc})", file=sys.stderr)
                 q = None
-            if q is not None and q.shape[1] != self.vectors.shape[1]:
+            if q is not None and q.shape[1] != vectors.shape[1]:
                 print("[search] размерность индекса не совпадает с эмбеддером, отключаю векторы",
                       file=sys.stderr)
                 self.vectors = None
             elif q is not None:
-                sims = self.vectors @ normalize_rows(q)[0]
+                sims = vectors @ normalize_rows(q)[0]
                 rankings.append([int(i) for i in np.argsort(-sims)[:top * 2]])
 
         fused = defaultdict(float)
