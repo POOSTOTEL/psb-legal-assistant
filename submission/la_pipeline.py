@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 
 from la_config import Settings, load_settings
 from la_check import ARTICLE_REF_RE, CLAUSE_NO, CLAUSE_REF_RE, NUMBER, unsupported_refs
+from la_dates import date_hints
 from la_kb import (CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
                    iter_lines, load_documents, outline)
 from la_llm import ApiClient
-from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DIALOG_TEMPLATE,
+from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DATES_TEMPLATE, DIALOG_TEMPLATE,
                         FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
                         USER_TEMPLATE)
 from la_search import HybridIndex
@@ -41,7 +42,8 @@ TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Ass
                      re.IGNORECASE | re.MULTILINE)
 FRAGMENTS_RE = re.compile(r"\**ФРАГМЕНТЫ\**\s*:", re.IGNORECASE)
 REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", re.IGNORECASE | re.DOTALL)
-TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа)\s*>", re.IGNORECASE)
+TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа|справка_о_датах)\s*>",
+                    re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
 SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
@@ -119,7 +121,9 @@ def tidy(text: str) -> str:
     """Убирает разметку и предложения-довески, которых в ответе быть не должно."""
     text = MARKUP_RE.sub("", text)
     sentences = SENTENCE_END_RE.split(" ".join(text.split()))
-    kept = [s for s in sentences if not s.lower().startswith(EXTRA_STARTS)]
+    # "Дополнительно: ..." убираем, а "Дополнительное соглашение ..." должно остаться
+    kept = [s for s in sentences
+            if not re.match(r"(?:" + "|".join(EXTRA_STARTS) + r")(?![а-яё])", s.lower())]
     return " ".join(kept or sentences)
 
 
@@ -134,11 +138,12 @@ def polarity(text: str) -> str:
     return match.group(1).lower() if match else ""
 
 
-def pick_answer(texts: list[str]) -> int:
+def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
     """Номер ответа, который лучше всего согласуется с остальными.
 
     Модель иногда ошибается случайно: отказывает, хотя ответ есть, или приводит число,
     которого нет в других ее же ответах. Такой вариант проигрывает согласованным.
+    flaws - число ссылок каждого ответа, которых нет в контексте: такой ответ хуже любого.
     При равенстве остается первый ответ, новый текст здесь не появляется.
     """
     if len(texts) < 3:
@@ -158,7 +163,8 @@ def pick_answer(texts: list[str]) -> int:
         others = set().union(*(facts[j] for j in range(len(texts)) if j != i))
         return len(facts[i] & others) - 2 * len(facts[i] - others)
 
-    return max(pool, key=lambda i: (agreement(i), -i))
+    flaws = flaws or [0] * len(texts)
+    return max(pool, key=lambda i: (-flaws[i], agreement(i), -i))
 
 
 def one_line(text: str) -> str:
@@ -384,14 +390,19 @@ class Assistant:
         history = TAG_RE.sub("", history)
         question = TAG_RE.sub("", messages[-1]["content"])
         dialog = DIALOG_TEMPLATE.format(history=history) if history else ""
+        # дата события обычно в последней реплике, реже в предыдущих
+        hints = (date_hints(question, [unit.doc for unit in units if unit.whole])
+                 or date_hints(history, [unit.doc for unit in units if unit.whole]))
+        dates = DATES_TEMPLATE.format(hints=hints) if hints else ""
 
         prompt = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": USER_TEMPLATE.format(
-                context=context, dialog=dialog, question=question)},
+                context=context, dialog=dialog, dates=dates, question=question)},
         ]
+        reference = "\n".join([context, history, question])
         try:
-            raw = self.generate(prompt, len(units))
+            raw = self.generate(prompt, len(units), reference)
             if self.s.self_check:
                 raw = self.self_check(context, dialog, question, raw)
         except Exception as exc:
@@ -401,7 +412,6 @@ class Assistant:
 
         # пункты, статьи, договоры и даты из ответа должны быть в контексте или в диалоге
         status = "ok"
-        reference = "\n".join([context, history, question])
         missing = unsupported_refs(text, reference)
         if missing:
             print(f"[assistant] нет в контексте: {missing}, прошу переписать", file=sys.stderr)
@@ -417,7 +427,7 @@ class Assistant:
         return Result(one_line(text) or FALLBACK_ANSWER, status,
                       self.sources(units, refs, text), timings)
 
-    def generate(self, prompt: list[dict], units_count: int) -> str:
+    def generate(self, prompt: list[dict], units_count: int, reference: str) -> str:
         """Ответ модели. Если хватает времени, берется лучший из нескольких вариантов."""
         time_left = getattr(self.client, "time_left", None)
         if self.s.votes < 2 or (time_left and time_left() < VOTE_MIN_SEC):
@@ -433,7 +443,8 @@ class Assistant:
                 except Exception as exc:
                     print(f"[assistant] дополнительный ответ не получен: {exc}", file=sys.stderr)
 
-        best = pick_answer([split_answer(raw, units_count)[0] for raw in variants])
+        texts = [split_answer(raw, units_count)[0] for raw in variants]
+        best = pick_answer(texts, [len(unsupported_refs(text, reference)) for text in texts])
         if best:
             print(f"[assistant] основной ответ расходится с остальными, взят вариант {best + 1}",
                   file=sys.stderr)

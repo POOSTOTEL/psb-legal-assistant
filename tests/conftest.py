@@ -34,7 +34,7 @@ class FakeClient:
 @pytest.fixture(scope="session")
 def settings():
     return replace(load_settings(), api_base="", llm_key="",
-                   use_embeddings=False, use_reranker=False, self_check=False)
+                   use_embeddings=False, use_reranker=False, self_check=False, votes=1)
 
 
 @pytest.fixture(scope="session")

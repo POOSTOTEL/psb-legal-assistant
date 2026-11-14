@@ -49,7 +49,8 @@ def unsupported_refs(answer: str, reference: str) -> list[str]:
 
     for group in CLAUSE_REF_RE.findall(answer):
         for number in re.findall(CLAUSE_NO, group):
-            if number not in reference:
+            # 3.1 не должен находиться внутри 13.11 или 3.15
+            if not re.search(r"(?<![\d.])" + re.escape(number) + r"(?!\.?\d)", reference):
                 missing.append(f"п. {number}")
 
     for group in ARTICLE_REF_RE.findall(answer):

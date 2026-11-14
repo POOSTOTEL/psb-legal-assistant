@@ -225,3 +225,77 @@ def test_tidy():
            "Вносится до 5-го числа (п. 3.2).")
     assert tidy(raw) == "Да. Арендная плата 450 000 рублей (п. 3.1). Вносится до 5-го числа (п. 3.2)."
     assert tidy("Кроме того, ничего.") == "Кроме того, ничего."
+    kept = "Адрес - Москва (п. 3.2). Дополнительное соглашение № 1 изменило адрес."
+    assert tidy(kept) == kept
+
+
+def test_pick_answer_keeps_first_when_agreed():
+    from la_pipeline import pick_answer
+
+    same = "Срок оплаты - 30 календарных дней (п. 4.2)."
+    assert pick_answer([same, same, "Оплата в течение 30 календарных дней (п. 4.2)."]) == 0
+
+
+def test_pick_answer_drops_odd_refusal():
+    from la_pipeline import pick_answer
+
+    refusal = "В базе знаний нет документов об этом, поэтому ответить по документам нельзя."
+    answer = "Срок оплаты - 30 календарных дней (п. 4.2)."
+    assert pick_answer([refusal, answer, answer]) == 1
+    assert pick_answer([answer, refusal, refusal]) == 1
+
+
+def test_pick_answer_drops_odd_number():
+    from la_pipeline import pick_answer
+
+    odd = "Срок оплаты - 45 календарных дней (п. 4.2)."
+    answer = "Срок оплаты - 30 календарных дней (п. 4.2)."
+    assert pick_answer([odd, answer, answer]) == 1
+    assert pick_answer(["Нет. Не требуется (п. 2.4).", "Да. Требуется (п. 2.4).",
+                        "Да. Требуется (п. 2.4)."]) == 1
+
+
+def test_votes_ask_model_three_times(settings):
+    client = FakeClient()
+    bot = Assistant(KB_PATH, replace(settings, votes=3), client=client)
+    result = bot.answer([{"role": "user", "content": "Какая арендная плата по договору аренды?"}])
+    assert result.status == "ok"
+    assert len(client.calls) == 3
+
+
+def test_question_periods():
+    from datetime import date
+
+    from la_dates import question_periods
+
+    assert question_periods("Что по договору П-17/2024 и письму от 15.04.2025?") == []
+    periods = question_periods("Договор на 12 млн заключали в августе 2024 года.")
+    assert [(start, end) for _, start, end in periods] == [(date(2024, 8, 1), date(2024, 8, 31))]
+    periods = question_periods("Спецификация подписана 15 сентября 2024 г.")
+    assert periods[0][1] == date(2024, 9, 15)
+    assert question_periods("А как было в 2024 году?")[0][2] == date(2024, 12, 31)
+
+
+def test_date_hints_compare_with_documents(assistant):
+    from la_dates import date_hints
+
+    company = [doc for doc in assistant.documents if not doc.is_law]
+    hints = date_hints("Спецификацию подписали 1 октября 2024 г. Куда везти товар?", company)
+    assert "совпадает с 01.10.2024" in hints
+    hints = date_hints("Договор с иностранным контрагентом подписывали 10.04.2025.", company)
+    assert "раньше 21.04.2025" in hints and "позже 01.03.2025" in hints
+    assert date_hints("Какой срок оплаты по договору П-17/2024?", company) == ""
+
+
+def test_clause_number_is_not_matched_inside_another():
+    from la_check import unsupported_refs
+
+    assert unsupported_refs("Штраф (п. 3.1).", "Статья 13.11 и пункт 3.15.") == ["п. 3.1"]
+    assert unsupported_refs("Штраф (п. 3.1).", "3.1. Арендная плата") == []
+
+
+def test_pick_answer_drops_variant_with_bad_reference():
+    from la_pipeline import pick_answer
+
+    answer = "Срок оплаты - 30 календарных дней (п. 4.2)."
+    assert pick_answer([answer, answer, answer], [1, 0, 0]) == 1
