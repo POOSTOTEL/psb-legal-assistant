@@ -40,9 +40,8 @@ class ApiClient:
             return TIMEOUT
         return self.deadline - time.time()
 
-    def _post(self, path: str, key: str, payload: dict, base: str = "") -> dict:
-        base = base or self.s.api_base
-        if not base or not key:
+    def _post(self, path: str, key: str, payload: dict) -> dict:
+        if not self.s.api_base or not key:
             raise LLMError("не заданы LLM_BASE_URL / LLM_API_KEY")
         error = ""
         for attempt in range(RETRIES):
@@ -51,7 +50,7 @@ class ApiClient:
                 raise LLMError(f"{path}: время прогона вышло")
             try:
                 response = self.http.post(
-                    base + path,
+                    self.s.api_base + path,
                     headers={"Authorization": "Bearer " + key},
                     json=payload,
                     timeout=min(TIMEOUT, left),
@@ -109,7 +108,7 @@ class ApiClient:
                 "model": self.s.emb_model,
                 "input": part,
                 "encoding_format": "float",
-            }, self.s.retrieval_base)
+            })
             try:
                 items = sorted(result["data"], key=lambda item: item.get("index", 0))
                 got = [item["embedding"] for item in items]
@@ -126,7 +125,7 @@ class ApiClient:
             "query": query,
             "documents": documents,
             "top_n": min(top_n, len(documents)),
-        }, self.s.retrieval_base)
+        })
         try:
             items = result.get("results") or result.get("data") or []
             indices = [int(item["index"]) for item in items]

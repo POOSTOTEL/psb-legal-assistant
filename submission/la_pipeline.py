@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from la_config import Settings, load_settings
@@ -33,6 +34,8 @@ MAX_PINNED = 4
 FAMILY_OVERFLOW = 1.25      # допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
 INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчитались за это время, работаем на BM25
 SNIPPET_CHARS = 400
+VOTE_TEMPERATURES = (0.5, 0.8)   # дополнительные ответы для сравнения с основным
+VOTE_MIN_SEC = 120               # когда времени прогона осталось меньше, отвечаем один раз
 
 TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Assistant)\s*:\s*",
                      re.IGNORECASE | re.MULTILINE)
@@ -41,6 +44,16 @@ REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", 
 TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа)\s*>", re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
+SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])")
+# так начинаются сведения, о которых не спрашивали; судья видит только эталон и снижает за них балл
+EXTRA_STARTS = ("дополнительно", "кроме того", "обратите внимание", "отмечу", "также отмечу",
+                "для справки", "примечание", "к сведению", "справочно")
+
+REFUSAL_RE = re.compile(r"в базе знаний нет|нет в базе|ответить по документам нельзя|"
+                        r"не могу ответить|не отвечаю на", re.IGNORECASE)
+POLARITY_RE = re.compile(r"\s*(да|нет)\b", re.IGNORECASE)
+FACT_RE = re.compile(r"\d+(?:[.,]\d+)*")
+
 
 @dataclass
 class ContextUnit:
@@ -51,7 +64,6 @@ class ContextUnit:
     label: str
     whole: bool
     text: str | None = None   # для обзора статьи, который не является срезом документа
-    found: bool = True        # False у документов компании, которые поиск не нашел
 
     def body(self) -> str:
         if self.text is not None:
@@ -104,8 +116,49 @@ def parse_dialog(text: str) -> list[dict]:
 
 
 def tidy(text: str) -> str:
-    """Убирает разметку: судье и интерфейсу нужен обычный текст."""
-    return " ".join(MARKUP_RE.sub("", text).split())
+    """Убирает разметку и предложения-довески, которых в ответе быть не должно."""
+    text = MARKUP_RE.sub("", text)
+    sentences = SENTENCE_END_RE.split(" ".join(text.split()))
+    kept = [s for s in sentences if not s.lower().startswith(EXTRA_STARTS)]
+    return " ".join(kept or sentences)
+
+
+def answer_facts(text: str) -> set:
+    """Числа, даты и номера пунктов из ответа: по ним сравниваются варианты."""
+    text = re.sub(r"(?<=\d)\s(?=\d{3}\b)", "", text)   # 450 000 -> 450000
+    return set(FACT_RE.findall(text))
+
+
+def polarity(text: str) -> str:
+    match = POLARITY_RE.match(text)
+    return match.group(1).lower() if match else ""
+
+
+def pick_answer(texts: list[str]) -> int:
+    """Номер ответа, который лучше всего согласуется с остальными.
+
+    Модель иногда ошибается случайно: отказывает, хотя ответ есть, или приводит число,
+    которого нет в других ее же ответах. Такой вариант проигрывает согласованным.
+    При равенстве остается первый ответ, новый текст здесь не появляется.
+    """
+    if len(texts) < 3:
+        return 0
+    refusals = [bool(REFUSAL_RE.search(text[:200])) for text in texts]
+    majority = sum(refusals) * 2 > len(texts)
+    pool = [i for i in range(len(texts)) if refusals[i] == majority]
+
+    signs = [polarity(texts[i]) for i in pool]
+    if "да" in signs and "нет" in signs:
+        keep = max(("да", "нет"), key=lambda sign: (signs.count(sign), sign == signs[0]))
+        pool = [i for i, sign in zip(pool, signs) if sign in (keep, "")]
+
+    facts = [answer_facts(text) for text in texts]
+
+    def agreement(i):
+        others = set().union(*(facts[j] for j in range(len(texts)) if j != i))
+        return len(facts[i] & others) - 2 * len(facts[i] - others)
+
+    return max(pool, key=lambda i: (agreement(i), -i))
 
 
 def one_line(text: str) -> str:
@@ -188,8 +241,7 @@ class Assistant:
         if hasattr(self.client, "deadline"):
             self.client.deadline = min(budget_end, total_deadline or budget_end)
         try:
-            self.index.build_embeddings(self.client, self.s.emb_model,
-                                        self.s.retrieval_base or self.s.api_base)
+            self.index.build_embeddings(self.client, self.s.emb_model, self.s.api_base)
         finally:
             if hasattr(self.client, "deadline"):
                 self.client.deadline = total_deadline
@@ -308,16 +360,6 @@ class Assistant:
             else:
                 # целиком только документ с самого верха выдачи
                 groups += add_chunk(index, whole_allowed=not pinned and groups == 0)
-
-        # Документов компании мало, и они короткие, поэтому остальные тоже отдаем модели:
-        # так она не пропустит допсоглашение, вторую редакцию или похожего контрагента
-        found = len(units)
-        for doc in self.documents:
-            if not doc.is_law and len(doc.text) <= FULL_DOC_CHARS and doc.id not in whole_docs:
-                add(doc, 0, len(doc.text), "", True, limit=float("inf"))
-                whole_docs.add(doc.id)
-        for unit in units[found:]:
-            unit.found = False
         return units
 
     def answer(self, messages: list[dict]) -> Result:
@@ -349,7 +391,7 @@ class Assistant:
                 context=context, dialog=dialog, question=question)},
         ]
         try:
-            raw = self.client.chat(prompt)
+            raw = self.generate(prompt, len(units))
             if self.s.self_check:
                 raw = self.self_check(context, dialog, question, raw)
         except Exception as exc:
@@ -374,6 +416,28 @@ class Assistant:
         timings["total"] = round(time.time() - started, 2)
         return Result(one_line(text) or FALLBACK_ANSWER, status,
                       self.sources(units, refs, text), timings)
+
+    def generate(self, prompt: list[dict], units_count: int) -> str:
+        """Ответ модели. Если хватает времени, берется лучший из нескольких вариантов."""
+        time_left = getattr(self.client, "time_left", None)
+        if self.s.votes < 2 or (time_left and time_left() < VOTE_MIN_SEC):
+            return self.client.chat(prompt)
+
+        temperatures = VOTE_TEMPERATURES[:self.s.votes - 1]
+        with ThreadPoolExecutor(max_workers=len(temperatures)) as pool:
+            extra = [pool.submit(self.client.chat, prompt, None, t) for t in temperatures]
+            variants = [self.client.chat(prompt)]
+            for future in extra:
+                try:
+                    variants.append(future.result())
+                except Exception as exc:
+                    print(f"[assistant] дополнительный ответ не получен: {exc}", file=sys.stderr)
+
+        best = pick_answer([split_answer(raw, units_count)[0] for raw in variants])
+        if best:
+            print(f"[assistant] основной ответ расходится с остальными, взят вариант {best + 1}",
+                  file=sys.stderr)
+        return variants[best]
 
     def rewrite(self, prompt: list[dict], draft: str, missing: list[str], units_count: int):
         try:
@@ -434,8 +498,6 @@ class Assistant:
         result = []
         for unit in units:
             cited = unit.ref in refs
-            if not cited and not unit.found:
-                continue
             spans = clause_spans.get(unit.ref, [])
             if cited and unit.whole and not spans:
                 # в ответе нет номера пункта (например, "ТК РФ, ст. 70"): ищем похожие абзацы

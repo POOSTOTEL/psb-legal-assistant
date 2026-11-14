@@ -44,7 +44,6 @@ def env_flag(name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class Settings:
     api_base: str
-    retrieval_base: str   # отдельный адрес для эмбеддингов и реранкера, обычно пустой
     llm_key: str
     embed_key: str
     rerank_key: str
@@ -58,6 +57,7 @@ class Settings:
     use_embeddings: bool
     use_reranker: bool
     self_check: bool
+    votes: int   # сколько ответов модели сравнивается по каждому вопросу
     max_units: int
     context_chars: int
     time_budget_sec: int
@@ -72,21 +72,21 @@ def load_settings() -> Settings:
     return Settings(
         api_base=env_first("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL").rstrip("/"),
         llm_key=llm_key,
-        retrieval_base=env("RETRIEVAL_BASE_URL").rstrip("/"),
-        embed_key=env_first("EMBEDDER_API_KEY", "RETRIEVAL_API_KEY") or llm_key,
-        rerank_key=env_first("RERANKER_API_KEY", "RETRIEVAL_API_KEY") or llm_key,
+        embed_key=env("EMBEDDER_API_KEY") or llm_key,
+        rerank_key=env("RERANKER_API_KEY") or llm_key,
         llm_model=env_first("LLM_MODEL", "OPENAI_MODEL", "GEN_MODEL",
                             default="deepseek/deepseek-v4.1-flash"),
         emb_model=env("EMB_MODEL", "baai/bge-m3"),
         reranker_model=env("RERANKER_MODEL", "cohere/rerank-5-fast"),
         temperature=env_float("TEMPERATURE", 0.0),
         max_tokens=max(256, env_int("MAX_TOKENS", 1024)),
-        max_workers=max(1, env_int("MAX_WORKERS", 8)),
+        max_workers=max(1, env_int("MAX_WORKERS", 4)),
         use_embeddings=env_flag("LA_USE_EMBEDDINGS", True),
         use_reranker=env_flag("LA_USE_RERANKER", True),
         self_check=env_flag("LA_SELF_CHECK", False),
+        votes=max(1, env_int("LA_VOTES", 3)),
         max_units=max(1, env_int("LA_MAX_UNITS", 5)),
-        context_chars=env_int("LA_CONTEXT_CHARS", 60000),
+        context_chars=env_int("LA_CONTEXT_CHARS", 30000),
         # лимит платформы 20 минут, оставляем запас на запись файла
         time_budget_sec=env_int("LA_TIME_BUDGET_SEC", 17 * 60),
     )
