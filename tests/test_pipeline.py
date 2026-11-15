@@ -178,10 +178,9 @@ def test_outline_highlight(settings):
     question = "Какая основная ставка налога на прибыль организаций?"
     assistant = Assistant(KB_PATH, settings, client=FakeClient(reply + "\nФРАГМЕНТЫ: 1, 2, 3, 4, 5, 6"))
     result = assistant.answer([{"role": "user", "content": question}])
-    overview = next(s for s in result.sources if s["label"] == "обзор пунктов статьи"
-                    and s["title"].startswith("НК ст284"))
-    doc = assistant.docs[overview["doc_id"]]
-    span = overview["spans"][0]
+    point = next(s for s in result.sources if s["label"] == "ст. 284, п. 1")
+    doc = assistant.docs[point["doc_id"]]
+    span = point["spans"][0]
     assert doc.text[span["start"]:span["end"]].startswith("1. Налоговая ставка")
 
 
@@ -471,3 +470,26 @@ def test_every_named_article_gets_text(assistant):
     for article in ("145", "284"):
         own = [unit for unit in units if unit.doc.article == article and unit.text is None]
         assert own, article
+
+
+def test_dictionary_does_not_fire_on_similar_words():
+    from la_terms import expand_query
+
+    for question in ("Договор с иностранным контрагентом", "Какой минимальный штраф по ст. 13.11?",
+                     "НДФЛ при переработке товаров", "Подпись электронного документа",
+                     "Обращение с коммунальными отходами", "Налоговая санкция при смягчающих обстоятельствах",
+                     "Гарантии работнику на испытании", "Лимит сверхурочных в год"):
+        assert expand_query(question).startswith(question)
+        added = expand_query(question)[len(question):]
+        assert "сверхурочная" not in added and "иностранным" not in added and "минимальный размер" not in added
+        assert "электроэнергия" not in added and "санкционная" not in added and "гарантийный" not in added
+
+
+def test_dictionary_still_fires_on_slang():
+    from la_terms import expand_query
+
+    assert "предоплата" in expand_query("Можно оплатить авансом?")
+    assert "сверхурочная работа" in expand_query("Сколько переработок можно в год?")
+    assert "минимальный размер оплаты труда" in expand_query("Какая сейчас минималка?")
+    assert "аффилированными" in expand_query("Договор с дочкой нужно согласовывать?")
+    assert "юридический отдел" in expand_query("Юротдел согласует?")
