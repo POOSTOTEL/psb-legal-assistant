@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from la_config import Settings, load_settings
 from la_check import ARTICLE_REF_RE, CLAUSE_NO, CLAUSE_REF_RE, NUMBER, unsupported_refs
 from la_dates import date_hints
-from la_kb import (CLAUSE_RE, CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
-                   iter_lines, load_documents, outline)
+from la_kb import (CLAUSE_RE, POINT_RE, Document, build_chunks, find_clause_spans, iter_lines,
+                   law_points, load_documents, outline)
 from la_llm import ApiClient
 from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DATES_TEMPLATE, DIALOG_TEMPLATE,
                         LINKS_TEMPLATE,
@@ -33,6 +33,10 @@ MAX_OUTLINES = 3
 WHOLE_LAW_CHARS = 22000     # статью такого размера отдаем целиком, если вопрос про нее
 MAX_CHUNKS_PER_DOC = 4      # иначе одна большая статья занимает весь контекст
 MAX_PINNED = 4
+POINT_CHARS = 9000          # пункт статьи короче этого отдаем целиком, а не куском
+DOC_SHARE_CHARS = 15000     # столько места в контексте может занять кусками одна статья
+PINNED_RESERVE = 8000       # столько оставляем каждому из остальных названных документов
+MAX_NAMED_POINTS = 3
 FAMILY_OVERFLOW = 1.25      # допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
 INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчитались за это время, работаем на BM25
 SNIPPET_CHARS = 400
@@ -48,6 +52,24 @@ TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|�
                     r"связи_документов)\s*>",
                     re.IGNORECASE)
 POINT_REF_RE = re.compile(r"(?:п\.|пункт\w*)\s*(" + NUMBER + ")", re.IGNORECASE)
+# пункт или часть статьи, названные в вопросе: "п. 2 ст. 284", "часть 13"
+NAMED_POINT_RE = re.compile(r"(?:\bп\.|\bпункт\w*|\bч\.|\bчаст[ьиью]\w*)\s*"
+                            r"(\d+(?:\.\d+)?(?:-\d+)?)", re.IGNORECASE)
+# номер договора в вопросе пишут по-разному: "П-17/2024", "П-17", "ПТ 05", "п-17"
+CONTRACT_REF_RE = re.compile(r"(?<![А-ЯЁA-Zа-яёa-z])(?:([А-ЯЁ]{1,3})[-\s]?|([а-яё]{1,3})-)(\d{1,4})(?!\d)")
+# по каким словам рядом с номером статьи понятно, о каком законе речь
+LAW_NAMES = {
+    "нк": re.compile(r"\bнк\b|налогов\w+\s+кодекс"),
+    "тк": re.compile(r"\bтк\b|трудов\w+\s+кодекс"),
+    "коап": re.compile(r"\bкоап\b|кодекс\w*\s+(?:рф\s+)?об\s+административн"),
+    "152фз": re.compile(r"152\s*-?\s*фз|фз\D{0,3}152|закон\w*\s+о\s+персональн"),
+    "мрот": re.compile(r"\bмрот\b|закон\w*\s+о\s+минимальн"),
+}
+OTHER_LAW_RE = re.compile(
+    r"\b(?:гк|ук|жк|бк|апк|гпк|упк|ск|зк)\b|"
+    r"(?:гражданск|уголовн|жилищн|бюджетн|арбитражн|семейн|земельн)\w*\s+(?:процессуальн\w+\s+)?кодекс")
+# название закона стоит сразу после номера статьи, до запятой или следующей ссылки
+NEXT_PART_RE = re.compile(r"[,;?!]|ст\.|стать")
 MARKUP_RE = re.compile(r"\*\*|__|^\s*(?:#+|[-*])\s+", re.MULTILINE)
 
 REFUSAL_RE = re.compile(r"в базе знаний нет|нет в базе|ответить по документам нельзя|"
@@ -59,6 +81,7 @@ FRAGMENT_LINE_RE = re.compile(
     r"|^\W*фрагмент\w*\s+((?:\d+[\s,и]*)+)\.?\s*$",
     re.IGNORECASE | re.MULTILINE)
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+MIXED_WORD_RE = re.compile(r"[а-яё][a-z]|[a-z][а-яё]")
 FACT_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -177,7 +200,9 @@ def ungrounded(text: str, reference: str, known: set) -> int:
     счет нужен только чтобы выбрать из нескольких вариантов более подтвержденный.
     """
     numbers = {fact for fact in answer_facts(text) if len(fact) > 1}
-    return 10 * len(unsupported_refs(text, reference)) + len(numbers - known)
+    # модель изредка вставляет латинские буквы в русское слово ("уголovno")
+    garbled = len(MIXED_WORD_RE.findall(text))
+    return 10 * len(unsupported_refs(text, reference)) + 5 * garbled + len(numbers - known)
 
 
 def document_links(documents) -> str:
@@ -195,6 +220,18 @@ def document_links(documents) -> str:
             if CLAUSE_REF_RE.search(line):
                 links.append(f'- "{doc.title}": "{line.strip()[:300]}"')
     return "\n".join(links)
+
+
+def point_label(doc: Document, numbers: list[str]) -> str:
+    """Подпись куска статьи: "ст. 284, п. 3", "ст. 164, пункты 4 - 6", "примечание 1"."""
+    if numbers[0].startswith("прим."):
+        names = [number.split()[-1] for number in numbers]
+        label = "примечание " + names[0] if len(names) == 1 else f"примечания {names[0]} - {names[-1]}"
+    elif len(numbers) == 1:
+        label = "п. " + numbers[0]
+    else:
+        label = f"пункты {numbers[0]} - {numbers[-1]}"
+    return f"ст. {doc.article}, {label}" if doc.article else label
 
 
 def one_line(text: str) -> str:
@@ -259,6 +296,7 @@ class Assistant:
         self.chunks = build_chunks(self.documents)
         self.index = HybridIndex(self.documents, self.chunks)
         self.hurry = False   # solution.py включает, когда прогон не укладывается в срок
+        self.points = {doc.id: law_points(doc) for doc in self.documents if doc.is_law}
         if self.client.available and self.s.use_embeddings:
             self.build_embeddings()
         print(f"[assistant] документов: {len(self.documents)}, фрагментов: {len(self.chunks)}, "
@@ -282,16 +320,35 @@ class Assistant:
                 self.client.deadline = total_deadline
 
     def mentioned_docs(self, text: str) -> list[Document]:
-        """Документы, прямо названные в вопросе: статья закона или номер договора."""
-        articles = set()
-        for group in ARTICLE_REF_RE.findall(text):
-            articles.update(re.findall(NUMBER, group))
-        contracts = {"contract:" + "-".join(m.groups()).lower()
-                     for m in CONTRACT_NO_RE.finditer(text.upper())}
+        """Документы, прямо названные в вопросе: номер договора или статья закона."""
         found = []
+        refs = {((upper or lower).lower(), int(number))
+                for upper, lower, number in CONTRACT_REF_RE.findall(text)}
         for doc in self.documents:
-            if (doc.is_law and doc.article in articles) or doc.family in contracts:
-                found.append(doc)
+            if doc.family.startswith("contract:"):
+                letters, number = doc.family.split(":", 1)[1].split("-")[:2]
+                if (letters, int(number)) in refs:
+                    found.append(doc)
+
+        lowered = text.lower()
+        for match in ARTICLE_REF_RE.finditer(text):
+            # Какой это закон, видно по словам после номера ("ст. 9 ТК РФ") или перед словом
+            # "статья" ("Налогового кодекса статья 164"). Соседнюю ссылку на статью не смотрим.
+            last = match.start(1) + [m.end() for m in re.finditer(NUMBER, match.group(1))][-1]
+            after = NEXT_PART_RE.split(lowered[last:last + 40])[0]
+            before = lowered[max(0, match.start() - 30):match.start()]
+            if re.search(r"[\d,;?!]", before):
+                before = ""   # там другая ссылка или другая часть фразы
+            around = before + " " + after
+            named = {code for code, pattern in LAW_NAMES.items() if pattern.search(around)}
+            foreign = bool(OTHER_LAW_RE.search(around))
+            for number in re.findall(NUMBER, match.group(1)):
+                for doc in self.documents:
+                    if not doc.is_law or doc.article != number or doc in found:
+                        continue
+                    code = doc.title.split()[0].lower()
+                    if (named and code in named) or (not named and not foreign):
+                        found.append(doc)
         return found[:MAX_PINNED]
 
     def retrieve(self, messages: list[dict]) -> list[ContextUnit]:
@@ -303,7 +360,8 @@ class Assistant:
         hits = self.index.search(query, CANDIDATES, client)
         # вопрос впереди: при обрезке длинной истории он не должен потеряться
         hits = self.rerank(f"{question} {history}".strip(), hits)
-        return self.build_context(hits, self.mentioned_docs(f"{question} {history}"))
+        named_points = set(NAMED_POINT_RE.findall(question))
+        return self.build_context(hits, self.mentioned_docs(f"{question} {history}"), named_points)
 
     def rerank(self, query: str, hits: list[int]) -> list[int]:
         if not self.s.use_reranker or not self.client.available or len(hits) < 2:
@@ -317,12 +375,30 @@ class Assistant:
         picked = [hits[i] for i in order]
         return picked + [i for i in hits if i not in picked]
 
-    def build_context(self, hits: list[int], pinned=()) -> list[ContextUnit]:
+    def point_span(self, doc: Document, start: int, end: int):
+        """Границы и название пунктов статьи, которые задевает кусок текста.
+
+        Поиск находит середину пункта, а ставка или штраф стоят в его начале или конце,
+        поэтому кусок расширяется до границ пунктов. Сам кусок при этом не урезается:
+        если расширение в обе стороны слишком велико, расширяем в одну или не трогаем.
+        """
+        touched = [p for p in self.points.get(doc.id, ()) if p[1] < end and p[2] > start]
+        if not touched:
+            return start, end, None
+        left, right = min(start, touched[0][1]), max(end, touched[-1][2])
+        for s, e in ((left, right), (left, end), (start, right)):
+            if e - s <= POINT_CHARS:
+                return s, e, point_label(doc, [p[0] for p in touched])
+        return start, end, None
+
+    def build_context(self, hits: list[int], pinned=(), named_points=()) -> list[ContextUnit]:
         units = []
         whole_docs = set()
         outlined = set()
         seen_chunks = set()
         chunks_per_doc = {}
+        covered = {}   # какие куски каждой статьи уже в контексте
+        chars_per_doc = {}
         used = 0
 
         def add(doc, start, end, label, whole, text=None, limit=self.s.context_chars):
@@ -349,8 +425,46 @@ class Assistant:
                     whole_docs.add(member.id)
             return True
 
-        # если в вопросе названо несколько статей, каждой достается меньше места
-        per_doc = MAX_CHUNKS_PER_DOC if len(pinned) < 2 else 2
+        # если в вопросе названо несколько больших статей, каждой достается меньше места
+        large = [doc for doc in pinned if len(doc.text) > WHOLE_LAW_CHARS]
+        per_doc = MAX_CHUNKS_PER_DOC if len(large) < 2 else 2
+
+        def add_span(doc, start, end, label):
+            """Кусок большой статьи. Перед первым куском ставится обзор ее пунктов."""
+            nonlocal used
+            for s, e in covered.get(doc.id, ()):
+                if s <= start and end <= e:
+                    return False
+                if start < s and e < end:
+                    # уже добавленный кусок лежит внутри нового: добавляем только края
+                    left = add_span(doc, start, s, label)
+                    right = add_span(doc, e, end, label)
+                    return left or right
+                # частичное пересечение: добавляем только то, чего еще нет
+                if s <= start < e:
+                    start = e
+                elif s < end <= e:
+                    end = s
+            size = end - start
+            if size < 40:
+                return False
+            taken = chars_per_doc.get(doc.id, 0)
+            if taken and taken + size > DOC_SHARE_CHARS:
+                return False
+            overview = ""
+            if doc.id not in outlined and len(outlined) < MAX_OUTLINES:
+                overview = outline(doc)
+            # обзор без куска статьи бесполезен: если вместе не помещаются, берем только кусок
+            if units and used + len(overview) + size > self.s.context_chars:
+                overview = ""
+            if overview and add(doc, 0, 0, "обзор пунктов статьи", False, overview):
+                outlined.add(doc.id)
+            if not add(doc, start, end, label, False):
+                return False
+            covered.setdefault(doc.id, []).append((start, end))
+            chunks_per_doc[doc.id] = chunks_per_doc.get(doc.id, 0) + 1
+            chars_per_doc[doc.id] = taken + size
+            return True
 
         def add_chunk(index, whole_allowed=False):
             chunk = self.chunks[index]
@@ -365,36 +479,60 @@ class Assistant:
                     return True
             if index in seen_chunks or chunks_per_doc.get(doc.id, 0) >= per_doc:
                 return False
-            if doc.id not in outlined and len(outlined) < MAX_OUTLINES:
-                overview = outline(doc)
-                if overview and add(doc, 0, 0, "обзор пунктов статьи", False, overview):
-                    outlined.add(doc.id)
-            if not add(doc, chunk.start, chunk.end, chunk.label, False):
-                return False
             seen_chunks.add(index)
-            chunks_per_doc[doc.id] = chunks_per_doc.get(doc.id, 0) + 1
-            return True
+            start, end, label = self.point_span(doc, chunk.start, chunk.end)
+            # если пункт целиком не помещается, берем хотя бы сам найденный кусок
+            return (add_span(doc, start, end, label or chunk.label)
+                    or add_span(doc, chunk.start, chunk.end, chunk.label))
 
-        groups = 0   # договор со своими допсоглашениями считается за один блок
+        started = set()   # документы и семьи документов, уже занявшие место в контексте
         # сначала документы, названные в вопросе, потом остальное по рангу
-        for doc in pinned:
+        for position, doc in enumerate(pinned):
             if len(doc.text) <= FULL_DOC_CHARS:
-                groups += add_small(doc)
+                if add_small(doc):
+                    started.add(doc.family)
                 continue
+            # целиком, если после этого останется место остальным названным документам
+            reserve = PINNED_RESERVE * (len(pinned) - position - 1)
+            if (len(doc.text) <= WHOLE_LAW_CHARS
+                    and used + len(doc.text) + reserve <= self.s.context_chars
+                    and add(doc, 0, len(doc.text), "", True)):
+                whole_docs.add(doc.id)
+                started.add(doc.id)
+                continue
+            # пункты, названные в вопросе ("п. 2 ст. 284"), идут первыми
+            named = [p for p in self.points.get(doc.id, ()) if p[0] in named_points]
+            for number, start, end in named[:MAX_NAMED_POINTS]:
+                if end - start <= POINT_CHARS:
+                    add_span(doc, start, end, point_label(doc, [number]))
+                else:
+                    inside = [c.id for c in self.chunks
+                              if c.doc_id == doc.id and c.start < end and c.end > start]
+                    for index in inside[:2]:
+                        add_chunk(index)
             own = [i for i in hits if self.chunks[i].doc_id == doc.id]
             if not own:
                 own = [chunk.id for chunk in self.chunks if chunk.doc_id == doc.id]
-            groups += add_chunk(own[0], whole_allowed=len(pinned) == 1)
+            add_chunk(own[0])
+            if chunks_per_doc.get(doc.id):
+                started.add(doc.id)
 
-        for index in hits:
-            if groups >= max(self.s.max_units, len(pinned) + 2):
-                break
+        # Место делят документы, а не куски: у большой статьи может быть несколько кусков.
+        # Смотрим только верх выдачи: дальше реранкер уже ничего не упорядочивал.
+        limit = max(self.s.max_units, len(started) + 2)
+        for index in hits[:RERANK_TOP]:
             doc = self.docs[self.chunks[index].doc_id]
-            if len(doc.text) <= FULL_DOC_CHARS:
-                groups += add_small(doc)
+            small = len(doc.text) <= FULL_DOC_CHARS
+            key = doc.family if small else doc.id
+            if key not in started and len(started) >= limit:
+                continue
+            if small:
+                added = add_small(doc)
             else:
                 # целиком только документ с самого верха выдачи
-                groups += add_chunk(index, whole_allowed=not pinned and groups == 0)
+                added = add_chunk(index, whole_allowed=not pinned and not started)
+            if added:
+                started.add(key)
 
         # Документов компании мало, и они короткие, поэтому остальные тоже отдаем модели:
         # письмо может дополнять регламент, а допсоглашение менять договор, даже если
