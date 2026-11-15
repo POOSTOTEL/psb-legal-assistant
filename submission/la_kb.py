@@ -32,17 +32,7 @@ CONTRACT_NO_RE = re.compile(r"\b([А-ЯA-Z]{1,3})-(\d{1,4})[-/](\d{4})\b")
 CLAUSE_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s")
 # то же, но пункт может стоять в кавычках: в допсоглашениях новая редакция пункта цитируется
 QUOTED_CLAUSE_RE = re.compile(r'^\s*[\u00ab"]?(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s')
-# номер пункта бывает и с дефисом: "1.8-3."
-POINT_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,2})?(?:-\d{1,2})?)\.\s")
-# пометки справочной системы: "Пункт 1 изменен с 1 января 2026 г. - Федеральный закон ..."
-SERVICE_RE = re.compile(
-    r"^\s*(?:(?:Пункт|Подпункт|Часть|Абзац\w*|Статья|Наименование|Примечани\w+)\b[^\n]{0,80}?"
-    r"(?:изменен|дополнен|утратил|не действует)|Информация об изменениях|См\.)", re.IGNORECASE)
-# комментарий справочной системы стоит перед пунктом, к которому относится
-COMMENT_RE = re.compile(
-    r"^\s*(?:Федеральным[и]? закон|Положения (?:пункт|подпункт|част|стать|настоящ|абзац)|"
-    r"Действие положений|О конституционно|О проверке|Обратите внимание)", re.IGNORECASE)
-NOTES_RE = re.compile(r"^\s*Примечани[ея]\b", re.IGNORECASE)
+POINT_RE = re.compile(r"^\s*(\d{1,3}(?:\.\d{1,2})?)\.\s")
 ARTICLE_RE = re.compile(r"^\s*Статья\s+(\d+(?:\.\d+)*)\.?\s", re.IGNORECASE)
 TITLE_ARTICLE_RE = re.compile(r"ст\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 REVOKED_RE = re.compile(r"утратил\w*\s+силу", re.IGNORECASE)
@@ -280,52 +270,7 @@ def build_chunks(documents: list[Document]) -> list[Chunk]:
     return chunks
 
 
-def law_points(doc: Document) -> list[tuple[str, int, int]]:
-    """Пункты (части) статьи закона: номер и границы в тексте.
-
-    Подпункты "1)", "2)" остаются внутри своего пункта. Служебные пометки между пунктами
-    в границы не входят, а комментарий перед пунктом относится к нему, а не к предыдущему.
-    После слова "Примечания" нумерация начинается заново, такие пункты получают номер
-    "прим. 1".
-    """
-    points = []
-    number, start, end = None, 0, 0
-    comment = None   # где начинаются комментарии в хвосте текущего пункта
-    notes = False
-
-    def close():
-        if number is not None and end > start:
-            points.append((number, start, end))
-
-    for pos, line in iter_lines(doc.text):
-        if not line.strip() or SERVICE_RE.match(line):
-            continue
-        if NOTES_RE.match(line):
-            close()
-            number, notes, comment = None, True, None
-            continue
-        if ARTICLE_RE.match(line):
-            close()
-            number, comment = None, None
-            continue
-        match = POINT_RE.match(line)
-        if match:
-            close()
-            number = ("прим. " if notes else "") + match.group(1)
-            start = pos if comment is None else comment
-            comment = None
-        elif COMMENT_RE.match(line):
-            if comment is None:
-                comment = pos
-            continue
-        else:
-            comment = None
-        end = pos + len(line)
-    close()
-    return points
-
-
-def outline(doc: Document, max_line: int = 220, max_total: int = 9000) -> str:
+def outline(doc: Document, max_line: int = 220, max_total: int = 6000) -> str:
     """Начало каждого пункта большой статьи.
 
     Поиск по словам часто вытаскивает куски из середины статьи и пропускает
@@ -335,10 +280,7 @@ def outline(doc: Document, max_line: int = 220, max_total: int = 9000) -> str:
     lines = []
     total = 0
     for pos, line in iter_lines(doc.text):
-        if SERVICE_RE.match(line):
-            continue
-        # строка "Примечания:" нужна, чтобы было видно, где нумерация начинается заново
-        if not (ARTICLE_RE.match(line) or POINT_RE.match(line) or NOTES_RE.match(line)):
+        if not (ARTICLE_RE.match(line) or POINT_RE.match(line)):
             continue
         if any(s <= pos < e for s, e in doc.injection_spans):
             continue

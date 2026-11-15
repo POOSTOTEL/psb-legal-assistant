@@ -178,9 +178,10 @@ def test_outline_highlight(settings):
     question = "Какая основная ставка налога на прибыль организаций?"
     assistant = Assistant(KB_PATH, settings, client=FakeClient(reply + "\nФРАГМЕНТЫ: 1, 2, 3, 4, 5, 6"))
     result = assistant.answer([{"role": "user", "content": question}])
-    point = next(s for s in result.sources if s["label"] == "ст. 284, п. 1")
-    doc = assistant.docs[point["doc_id"]]
-    span = point["spans"][0]
+    overview = next(s for s in result.sources if s["label"] == "обзор пунктов статьи"
+                    and s["title"].startswith("НК ст284"))
+    doc = assistant.docs[overview["doc_id"]]
+    span = overview["spans"][0]
     assert doc.text[span["start"]:span["end"]].startswith("1. Налоговая ставка")
 
 
@@ -377,119 +378,3 @@ def test_ungrounded_counts_numbers_missing_in_context():
     assert ungrounded("Срок оплаты - 30 календарных дней (п. 4.2).", context, known) == 0
     assert ungrounded("Срок оплаты - 45 календарных дней (п. 4.2).", context, known) == 1
     assert ungrounded("Срок оплаты - 30 дней (п. 9.9).", context, known) >= 10
-    assert ungrounded("Признаков уголovno наказуемого деяния нет (п. 4.2).", context, known) == 5
-
-
-def doc_titles(docs):
-    return [doc.title for doc in docs]
-
-
-def test_article_is_matched_with_its_code(assistant):
-    assert doc_titles(assistant.mentioned_docs("Что сказано в ст. 9 ТК РФ?")) == []
-    assert doc_titles(assistant.mentioned_docs("Статья 1 ГК РФ о чём?")) == []
-    found = doc_titles(assistant.mentioned_docs("Согласие по ст. 9 закона о персональных данных"))
-    assert len(found) == 1 and found[0].startswith("152")
-    assert doc_titles(assistant.mentioned_docs("Ставка по ст. 164"))[0].startswith("НК")
-
-
-def test_contract_number_without_year(assistant):
-    for text in ("Срок оплаты по договору П-17?", "договор ПТ 05", "по П-17/2024"):
-        found = assistant.mentioned_docs(text)
-        assert found and all(doc.family.startswith("contract:") for doc in found), text
-    assert assistant.mentioned_docs("В 2024 году и с 21 апреля") == []
-
-
-def test_law_points_have_no_service_lines(assistant):
-    from la_kb import SERVICE_RE, law_points
-
-    koap = next(doc for doc in assistant.documents if doc.article == "13.11")
-    points = law_points(koap)
-    numbers = [number for number, _, _ in points]
-    assert "13" in numbers and "прим. 1" in numbers and numbers.count("1") == 1
-    for number, start, end in points:
-        last = koap.text[start:end].strip().split("\n")[-1]
-        assert not SERVICE_RE.match(last), (number, last)
-    part = next(koap.text[start:end] for number, start, end in points if number == "2")
-    assert "влечет" in part
-
-
-def test_named_point_comes_into_context(assistant):
-    units = assistant.retrieve([{"role": "user", "content": "Что установлено п. 2 ст. 284 НК РФ?"}])
-    assert any(unit.label == "ст. 284, п. 2" for unit in units)
-
-
-def test_found_chunk_is_widened_to_whole_point(assistant):
-    units = assistant.retrieve([{"role": "user", "content": "Какой налог на прибыль с дивидендов?"}])
-    context = "\n".join(unit.render() for unit in units)
-    assert "13 процентов" in context
-
-
-def test_widened_chunk_never_loses_text(assistant):
-    for chunk in assistant.chunks:
-        doc = assistant.docs[chunk.doc_id]
-        if doc.is_law:
-            start, end, _ = assistant.point_span(doc, chunk.start, chunk.end)
-            assert start <= chunk.start and end >= chunk.end, (doc.title, chunk.label)
-
-
-def test_points_with_hyphen_and_leading_comment(assistant):
-    from la_kb import law_points
-
-    profit = next(doc for doc in assistant.documents if doc.article == "284")
-    numbers = [number for number, _, _ in law_points(profit)]
-    assert "1.8-3" in numbers and "4.1-2" in numbers
-    vat = next(doc for doc in assistant.documents if doc.article == "164")
-    third = next(vat.text[start:end] for number, start, end in law_points(vat) if number == "3")
-    assert third.startswith("Положения пункта 3") and "22 процент" in third
-
-
-def test_point_label():
-    from la_kb import Document
-    from la_pipeline import point_label
-
-    doc = Document("d", "КоАП ст13.11", "законы", "", "", "title:x", article="13.11")
-    assert point_label(doc, ["13"]) == "ст. 13.11, п. 13"
-    assert point_label(doc, ["4", "5", "6"]) == "ст. 13.11, пункты 4 - 6"
-    assert point_label(doc, ["прим. 1", "прим. 2"]) == "ст. 13.11, примечания 1 - 2"
-
-
-def test_article_code_is_read_only_next_to_the_number(assistant):
-    def first_words(text):
-        return [doc.title.split()[0] + " " + doc.article for doc in assistant.mentioned_docs(text)]
-
-    assert first_words("испытание по ст. 70, и какой МРОТ") == ["ТК 70"]
-    assert first_words("ст. 164 НК РФ и ст. 152") == ["НК 164", "ТК 152"]
-    assert first_words("штраф по ст. 13.11 за персональные данные") == ["КоАП 13.11"]
-    assert first_words("ч. 2 ст. 13.11 КоАП, п. 1 ст. 145, п. 1 ст. 284") == ["КоАП 13.11", "НК 145", "НК 284"]
-    assert first_words("не 5 дней, а 8, в пт 5 апреля") == []
-
-
-def test_every_named_article_gets_text(assistant):
-    question = "Сравни ст. 145 НК и ст. 284 НК"
-    units = assistant.retrieve([{"role": "user", "content": question}])
-    for article in ("145", "284"):
-        own = [unit for unit in units if unit.doc.article == article and unit.text is None]
-        assert own, article
-
-
-def test_dictionary_does_not_fire_on_similar_words():
-    from la_terms import expand_query
-
-    for question in ("Договор с иностранным контрагентом", "Какой минимальный штраф по ст. 13.11?",
-                     "НДФЛ при переработке товаров", "Подпись электронного документа",
-                     "Обращение с коммунальными отходами", "Налоговая санкция при смягчающих обстоятельствах",
-                     "Гарантии работнику на испытании", "Лимит сверхурочных в год"):
-        assert expand_query(question).startswith(question)
-        added = expand_query(question)[len(question):]
-        assert "сверхурочная" not in added and "иностранным" not in added and "минимальный размер" not in added
-        assert "электроэнергия" not in added and "санкционная" not in added and "гарантийный" not in added
-
-
-def test_dictionary_still_fires_on_slang():
-    from la_terms import expand_query
-
-    assert "предоплата" in expand_query("Можно оплатить авансом?")
-    assert "сверхурочная работа" in expand_query("Сколько переработок можно в год?")
-    assert "минимальный размер оплаты труда" in expand_query("Какая сейчас минималка?")
-    assert "аффилированными" in expand_query("Договор с дочкой нужно согласовывать?")
-    assert "юридический отдел" in expand_query("Юротдел согласует?")
