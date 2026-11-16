@@ -19,7 +19,8 @@ CHAT_ATTEMPTS = 3        # сколько раз переспрашиваем п
 MAX_PAUSE = 20
 MAX_LIMIT = 16000
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-MAX_FAILS = 3            # после стольких отказов подряд реранкер больше не вызываем
+MAX_FAILS = 3            # после стольких отказов подряд реранкер ненадолго оставляем в покое
+RERANK_PAUSE_SEC = 20    # и пробуем снова: отключать его до конца прогона слишком дорого
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 # точка после "п", "ст", "ч", "г", "руб" не конец предложения
@@ -57,6 +58,8 @@ class ApiClient:
         self.http = httpx.Client(timeout=TIMEOUT)
         self.deadline = None   # time.time(), после которого запросы не отправляются
         self.rerank_fails = 0
+        self.rerank_paused_until = 0.0
+        self.failures = {"rerank": 0, "query_embedding": 0}   # для итоговой строки в логе
 
     @property
     def available(self) -> bool:
@@ -135,7 +138,7 @@ class ApiClient:
         raise LLMError("модель вернула пустой ответ")
 
     def embed(self, texts: list[str], batch: int = 32, quick: bool = False) -> list[list[float]]:
-        retries, timeout = (1, SEARCH_TIMEOUT) if quick else (RETRIES, TIMEOUT)
+        retries, timeout = (2, SEARCH_TIMEOUT) if quick else (RETRIES, TIMEOUT)
         vectors = []
         for i in range(0, len(texts), batch):
             part = texts[i:i + batch]
@@ -155,26 +158,37 @@ class ApiClient:
         return vectors
 
     def embed_query(self, text: str) -> list[list[float]]:
-        """Эмбеддинг одного запроса: одна попытка с коротким ожиданием."""
-        return self.embed([text], quick=True)
+        """Эмбеддинг одного запроса: короткое ожидание и один повтор."""
+        try:
+            return self.embed([text], quick=True)
+        except Exception:
+            self.failures["query_embedding"] += 1
+            raise
 
     def rerank(self, query: str, documents: list[str], top_n: int) -> list[int]:
-        if self.rerank_fails >= MAX_FAILS:
-            raise LLMError("реранкер отключен после нескольких отказов подряд")
+        if time.time() < self.rerank_paused_until:
+            raise LLMError("реранкер на паузе после нескольких отказов подряд")
         try:
             result = self._post("/rerank", self.s.rerank_key, {
                 "model": self.s.reranker_model,
                 "query": query,
                 "documents": documents,
                 "top_n": min(top_n, len(documents)),
-            }, retries=1, timeout=SEARCH_TIMEOUT)
+            }, retries=2, timeout=SEARCH_TIMEOUT)
             items = result.get("results") or result.get("data") or []
             indices = [int(item["index"]) for item in items]
         except (KeyError, TypeError, ValueError, AttributeError):
-            self.rerank_fails += 1
+            self.rerank_failed()
             raise LLMError("неожиданный формат ответа /rerank") from None
         except LLMError:
-            self.rerank_fails += 1
+            self.rerank_failed()
             raise
         self.rerank_fails = 0
         return [i for i in indices if 0 <= i < len(documents)]
+
+    def rerank_failed(self):
+        self.failures["rerank"] += 1
+        self.rerank_fails += 1
+        if self.rerank_fails >= MAX_FAILS:
+            self.rerank_fails = 0
+            self.rerank_paused_until = time.time() + RERANK_PAUSE_SEC

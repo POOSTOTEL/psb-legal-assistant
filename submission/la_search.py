@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import math
 import os
@@ -19,6 +20,7 @@ from la_text import tokenize
 
 RRF_K = 60
 EMBED_TEXT_CHARS = 2500
+SAME_MODEL_COSINE = 0.9   # ниже этого готовый индекс считаем построенным другой моделью
 
 
 class BM25:
@@ -81,20 +83,30 @@ class HybridIndex:
 
     def build_embeddings(self, client, model: str, api_base: str = "") -> bool:
         inputs = [self.embedding_text(i) for i in range(len(self.chunks))]
-        # адрес API в ключе нужен, чтобы векторы заглушки не подхватились настоящим эмбеддером
-        key = "\n\x00".join(inputs) + model + api_base
+        # База знаний не меняется, поэтому индекс можно посчитать заранее и положить рядом
+        # с модулями: тогда прогон не зависит от того, ответит ли эмбеддер на старте.
+        # В ключе тексты и имя модели без поставщика ("baai/bge-m3" и "bge-m3" - одно и то же).
+        key = "\n\x00".join(inputs) + model.lower().rsplit("/", 1)[-1]
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
         name = f"la_index_{digest}.npy"
-        # готовый индекс можно положить рядом с модулями, иначе кешируем в temp
         here = os.path.dirname(os.path.abspath(__file__))
         tmp_path = os.path.join(tempfile.gettempdir(), name)
-        for path in (os.path.join(here, name), tmp_path):
+        candidates = [os.path.join(here, name), tmp_path]
+        # платформа может назвать ту же модель иначе: тогда пробуем приложенный индекс,
+        # но только если сверка с эмбеддером прошла
+        candidates += sorted(set(glob.glob(os.path.join(here, "la_index_*.npy"))) - set(candidates))
+        for position, path in enumerate(candidates):
             if not os.path.isfile(path):
                 continue
             try:
-                self.vectors = as_matrix(np.load(path), len(inputs))
+                vectors = as_matrix(np.load(path), len(inputs))
             except (OSError, ValueError):
                 continue
+            if not self.same_model(client, inputs[0], vectors[0], strict=position > 1):
+                print(f"[search] индекс {path} построен другой моделью, считаю заново",
+                      file=sys.stderr)
+                continue
+            self.vectors = vectors
             print(f"[search] эмбеддинги взяты из {path}", file=sys.stderr)
             return True
 
@@ -108,6 +120,22 @@ class HybridIndex:
         except OSError:
             pass
         return True
+
+    @staticmethod
+    def same_model(client, text: str, stored: np.ndarray, strict: bool = False) -> bool:
+        """Сверяет готовый вектор первого куска с тем, что эмбеддер отдает сейчас.
+
+        Если эмбеддер не ответил, индекс с совпавшим именем оставляем: проверить нечем,
+        а без него поиск хуже. Индекс с чужим именем (strict) без сверки не берем.
+        """
+        try:
+            fresh = normalize_rows(as_matrix(client.embed([text]), 1))[0]
+        except Exception as exc:
+            print(f"[search] не удалось сверить готовый индекс ({exc})", file=sys.stderr)
+            return not strict
+        if fresh.shape != stored.shape:
+            return False
+        return float(fresh @ stored) >= SAME_MODEL_COSINE
 
     def search(self, query: str, top: int, client=None) -> list[int]:
         scores = self.bm25.scores(tokenize(query))

@@ -137,6 +137,10 @@ def main():
                 print(f"обработано {done}/{len(questions)}, {time.time() - started:.0f} с", flush=True)
 
     watchdog.cancel()
+    fallbacks = sum(answer == FALLBACK_ANSWER for answer in answers)
+    print(f"без ответа: {fallbacks}, сбоев реранкера: {client.failures['rerank']}, "
+          f"сбоев эмбеддинга запроса: {client.failures['query_embedding']}, "
+          f"векторный поиск: {'да' if assistant.embeddings_ready else 'нет'}", flush=True)
     print(f"submission.csv готов: {len(questions)} ответов", flush=True)
 
 

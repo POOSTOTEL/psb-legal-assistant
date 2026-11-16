@@ -1,3 +1,4 @@
+import pytest
 import io
 import zipfile
 
@@ -126,3 +127,55 @@ def test_bad_embeddings_fall_back_to_bm25(assistant):
     index = HybridIndex(assistant.documents, assistant.chunks)
     assert index.build_embeddings(Client(), "model", "http://bad") is False
     assert index.vectors is None
+
+
+def test_reranker_is_paused_not_switched_off():
+    import time
+
+    from la_config import load_settings
+    from la_llm import MAX_FAILS, ApiClient, LLMError
+
+    client = ApiClient(load_settings())
+    calls = []
+
+    def post(path, key, payload, retries=3, timeout=60):
+        calls.append(path)
+        raise LLMError("HTTP 503")
+
+    client._post = post
+    for _ in range(MAX_FAILS):
+        with pytest.raises(LLMError):
+            client.rerank("вопрос", ["а", "б"], 2)
+    # после нескольких отказов подряд запросы какое-то время не отправляются
+    with pytest.raises(LLMError):
+        client.rerank("вопрос", ["а", "б"], 2)
+    assert len(calls) == MAX_FAILS
+    # а потом реранкер пробуют снова
+    client.rerank_paused_until = time.time() - 1
+    client._post = lambda path, key, payload, retries=3, timeout=60: {"results": [{"index": 1}, {"index": 0}]}
+    assert client.rerank("вопрос", ["а", "б"], 2) == [1, 0]
+    assert client.failures["rerank"] == MAX_FAILS
+
+
+def test_bundled_index_is_checked_against_embedder(assistant):
+    import numpy as np
+
+    from la_search import HybridIndex
+
+    class Same:
+        def embed(self, texts, batch=32):
+            return [[1.0, 0.0, 0.0]]
+
+    class Other:
+        def embed(self, texts, batch=32):
+            return [[0.0, 1.0, 0.0]]
+
+    class Broken:
+        def embed(self, texts, batch=32):
+            raise RuntimeError("HTTP 503")
+
+    stored = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    assert HybridIndex.same_model(Same(), "текст", stored)
+    assert not HybridIndex.same_model(Other(), "текст", stored)
+    assert HybridIndex.same_model(Broken(), "текст", stored)
+    assert not HybridIndex.same_model(Broken(), "текст", stored, strict=True)
