@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { X } from '@lucide/vue'
+import { ArrowLeft, X } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { api } from '../api'
 import type { DocumentFocus, DocumentFull, Span } from '../types'
@@ -81,18 +81,26 @@ const heading = computed(() => {
 <template>
   <section class="panel flex flex-col overflow-hidden">
     <div v-if="!focus" class="m-auto max-w-[380px] p-6 text-center text-muted">
-      <h2 class="mb-1.5 text-lg font-bold text-ink">Просмотр документа</h2>
+      <h2 class="mb-1.5 text-lg text-ink">Просмотр документа</h2>
       <p>Выберите документ в базе знаний или нажмите на источник под ответом.</p>
     </div>
 
     <template v-else>
       <header class="border-b border-line bg-surface-2 px-4 py-3">
+        <button class="btn mb-2.5 flex items-center gap-1.5 md:hidden" @click="$emit('close')">
+          <ArrowLeft :size="15" />
+          Назад к ответу
+        </button>
         <div class="flex items-start justify-between gap-3">
           <div>
-            <h2 class="text-base font-bold">{{ heading }}</h2>
+            <h2 class="text-base">{{ heading }}</h2>
             <p v-if="doc?.subtitle" class="text-[13px] text-muted">{{ doc.subtitle }}</p>
           </div>
-          <button class="rounded-lg p-1 text-muted hover:bg-line" aria-label="Закрыть документ" @click="$emit('close')">
+          <button
+            class="rounded-lg p-1 text-muted hover:bg-line max-md:hidden"
+            aria-label="Закрыть документ"
+            @click="$emit('close')"
+          >
             <X :size="16" />
           </button>
         </div>
@@ -101,6 +109,7 @@ const heading = computed(() => {
           <span v-if="doc.status" class="badge" :class="doc.status === 'утратил силу' ? 'badge-danger' : 'badge-ok'">
             {{ doc.status }}
           </span>
+          <span v-if="focus.role" class="badge badge-neutral">{{ focus.role }}</span>
           <span v-if="evidenceCount" class="badge badge-warn">подсвечено фрагментов: {{ evidenceCount }}</span>
         </div>
         <p v-if="doc?.has_injection" class="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-[13px] text-danger">
@@ -119,7 +128,7 @@ const heading = computed(() => {
           <mark
             v-if="segment.kind === 'evidence'"
             data-evidence
-            class="rounded-[3px] bg-mark py-0.5 shadow-[0_0_0_2px_var(--color-mark)]"
+            class="rounded-[3px] bg-mark py-0.5 shadow-[0_0_0_2px_var(--color-mark)] outline-1 outline-offset-2 outline-action/60"
             >{{ segment.text }}</mark
           >
           <mark

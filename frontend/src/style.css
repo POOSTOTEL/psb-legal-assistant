@@ -1,25 +1,34 @@
 @import "tailwindcss";
 
+/*
+  Цвета взяты из официального набора логотипов ПСБ для экранов:
+  тёмно-синий фон и текст, фиолетовый и оранжевый из фирменного знака.
+  Шрифт по брендбуку - Gilroy, там же назван запасной - Verdana.
+*/
 @theme {
-  --color-page: #f3f4f8;
+  --color-brand: #001f74;
+  --color-brand-deep: #000f3c;
+  --color-page: #f3f4f9;
   --color-surface: #ffffff;
-  --color-surface-2: #f8f9fc;
-  --color-line: #dfe2ea;
-  --color-ink: #1b1f2a;
-  --color-muted: #667085;
-  --color-accent: #2f4ea8;
-  --color-accent-soft: #e7ecfb;
+  --color-surface-2: #f7f8fc;
+  --color-line: #dcdfeb;
+  --color-ink: #000f3c;
+  --color-muted: #5d6480;
+  --color-accent: #5b54e7;
+  --color-accent-soft: #ecebfd;
+  --color-action: #ff6200;
+  --color-action-soft: #fff0e6;
   --color-ok: #1d7a4f;
   --color-ok-soft: #e3f4ea;
   --color-warn: #9a5b00;
   --color-warn-soft: #fff1d6;
   --color-danger: #b3261e;
   --color-danger-soft: #fde7e5;
-  --color-mark: #ffe58a;
+  --color-mark: #ffe3cf;
   --radius-panel: 12px;
   /* уже этой ширины список документов уезжает в выдвижную панель */
   --breakpoint-wide: 1100px;
-  --font-sans: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  --font-sans: Gilroy, Verdana, 'Segoe UI', system-ui, sans-serif;
 }
 
 @layer base {
@@ -30,16 +39,25 @@
   }
 
   body {
-    @apply m-0 bg-page font-sans text-[15px] leading-normal text-ink;
+    @apply m-0 bg-page font-sans text-sm leading-normal text-ink;
   }
 
   button {
     @apply cursor-pointer;
   }
 
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-semibold;
+  }
+
   button:focus-visible,
   textarea:focus-visible,
-  input:focus-visible {
+  input:focus-visible,
+  summary:focus-visible,
+  [role='separator']:focus-visible {
     @apply outline-2 outline-offset-2 outline-accent;
   }
 }
@@ -67,5 +85,69 @@
 
   .badge-neutral {
     @apply bg-accent-soft text-accent;
+  }
+
+  .btn {
+    @apply rounded-[10px] border border-line bg-surface px-3 py-1.5 text-[13px] font-semibold text-ink hover:border-accent disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply rounded-[10px] bg-action px-3.5 py-2 font-semibold text-brand-deep hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  /* номер пункта в ответе, по нажатию открывается документ */
+  .ref-link {
+    @apply rounded px-0.5 font-semibold text-accent underline decoration-accent/40 underline-offset-2 hover:bg-accent-soft;
+  }
+
+  /* полоса между панелями, за которую их можно растянуть */
+  .splitter {
+    @apply relative w-3 shrink-0 cursor-col-resize touch-none select-none;
+  }
+
+  .splitter::after {
+    content: '';
+    @apply absolute inset-y-6 left-1/2 w-1 -translate-x-1/2 rounded-full bg-line transition-colors;
+  }
+
+  .splitter:hover::after,
+  .splitter[data-active='true']::after {
+    @apply bg-accent;
+  }
+
+  /* точки после "Ищу положения в базе знаний": место под них занято всегда */
+  .wait-dots {
+    @apply inline-block w-[1.6em] text-left;
+  }
+
+  .wait-dots span {
+    opacity: 0;
+    animation: wait-dot 1.2s steps(1, end) infinite;
+  }
+
+  .wait-dots span:nth-child(2) {
+    animation-delay: 0.3s;
+  }
+
+  .wait-dots span:nth-child(3) {
+    animation-delay: 0.6s;
+  }
+}
+
+@keyframes wait-dot {
+  0% {
+    opacity: 0;
+  }
+
+  25%,
+  100% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wait-dots span {
+    animation: none;
+    opacity: 1;
   }
 }

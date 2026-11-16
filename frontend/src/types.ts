@@ -64,4 +64,6 @@ export interface Health {
 export interface DocumentFocus {
   docId: string
   spans: Span[]
+  // подпись редакции в просмотре: "Действовала на дату события", "Для сравнения"
+  role?: string
 }

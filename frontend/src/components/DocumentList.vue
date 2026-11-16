@@ -120,7 +120,7 @@ function open(doc: DocumentInfo, hit?: SearchHit) {
 <template>
   <aside class="panel overflow-y-auto p-3">
     <div class="mb-2 flex items-center justify-between">
-      <h2 class="text-base font-bold">База знаний</h2>
+      <h2 class="text-base">База знаний</h2>
       <button
         class="rounded-lg p-1 text-muted hover:bg-line wide:hidden"
         aria-label="Закрыть базу знаний"
