@@ -1,0 +1,55 @@
+@startuml components
+!pragma layout smetana
+!include style.iuml
+skinparam defaultFontSize 15
+skinparam nodesep 18
+skinparam ranksep 34
+
+actor "Юрист" as user
+actor "Платформа\nавтопроверки" as platform
+
+package "frontend" as fe {
+  [Vue 3, TypeScript, Tailwind\nчат, история, документы] as chat
+}
+
+package "backend" as be {
+  [FastAPI, main.py\n/api/chat, /api/documents] as api
+}
+
+package "submission: ядро, Python 3.11" as core {
+  [solution.py\nпрогон по questions.csv] as solution
+  [la_pipeline\nконтекст, выбор ответа] as pipeline
+  [la_kb\nразбор базы, редакции] as kb
+  [la_search + la_terms\nBM25, векторы, синонимы] as search
+  [la_dates\nсравнение дат] as dates
+  [la_check\nсверка ссылок] as check
+  [la_llm + la_prompts\nклиент API, правила] as llm
+}
+
+database "knowledge-base.zip\n21 документ" as zip
+database "la_index_*.npy\n247 векторов" as index
+
+package "OpenAI-совместимый API" as provider {
+  [DeepSeek V4.1 Flash\n/chat/completions] as m1
+  [bge-m3\n/embeddings] as m2
+  [Qwen3 Reranker 8B\n/rerank] as m3
+}
+
+user --> chat
+chat --> api
+api --> pipeline
+platform --> solution
+solution --> pipeline
+
+pipeline --> kb
+pipeline --> search
+pipeline --> dates
+pipeline --> check
+pipeline --> llm
+kb --> zip
+search --> index
+
+llm --> m1
+llm --> m2
+llm --> m3
+@enduml

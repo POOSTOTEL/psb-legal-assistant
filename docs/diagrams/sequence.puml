@@ -1,0 +1,39 @@
+@startuml sequence
+!include style.iuml
+hide footbox
+skinparam defaultFontSize 15
+skinparam ParticipantPadding 6
+
+participant "Веб-чат\nVue 3" as ui
+participant "FastAPI\n/api/chat" as api
+participant "Assistant\nla_pipeline" as bot
+participant "HybridIndex\nla_search" as index
+participant "ApiClient\nla_llm" as llm
+participant "la_dates" as dates
+participant "la_check" as check
+
+ui -> api : POST /api/chat
+api -> bot : answer(messages)
+bot -> index : search(запрос + синонимы)
+index -> llm : embed_query, bge-m3
+index --> bot : 24 фрагмента: BM25 + векторы, RRF
+bot -> llm : rerank, Qwen3 Reranker 8B
+llm --> bot : 10 лучших
+bot -> bot : build_context
+bot -> dates : date_hints(вопрос, документы)
+
+group параллельно
+  bot -> llm : 3 x chat, DeepSeek V4.1 Flash
+  llm --> bot : варианты при t = 0, 0.5, 0.8
+end
+
+bot -> bot : pick_answer
+bot -> check : unsupported_refs(ответ, контекст)
+
+opt ссылки нет в контексте
+  bot -> llm : переписать ответ один раз
+end
+
+bot --> api : ответ, источники, позиции пунктов
+api --> ui : JSON
+@enduml

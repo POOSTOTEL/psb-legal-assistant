@@ -1,0 +1,54 @@
+skinparam dpi 150
+skinparam shadowing false
+skinparam defaultFontName Verdana
+skinparam defaultFontSize 13
+skinparam defaultFontColor #000F3C
+skinparam backgroundColor #FFFFFF
+skinparam ArrowColor #001F74
+skinparam ArrowThickness 1.3
+skinparam roundCorner 10
+
+skinparam package {
+  BackgroundColor #F3F4F9
+  BorderColor #001F74
+  FontColor #001F74
+  FontStyle bold
+}
+skinparam component {
+  BackgroundColor #FFFFFF
+  BorderColor #5B54E7
+}
+skinparam database {
+  BackgroundColor #FFF0E6
+  BorderColor #FF6200
+}
+skinparam cloud {
+  BackgroundColor #ECEBFD
+  BorderColor #5B54E7
+}
+skinparam actor {
+  BackgroundColor #FF6200
+  BorderColor #001F74
+}
+skinparam sequence {
+  LifeLineBorderColor #001F74
+  ParticipantBackgroundColor #FFFFFF
+  ParticipantBorderColor #5B54E7
+  ParticipantFontStyle bold
+  GroupBackgroundColor #ECEBFD
+  GroupBorderColor #5B54E7
+  ActorBackgroundColor #FF6200
+  ActorBorderColor #001F74
+}
+skinparam activity {
+  BackgroundColor #FFFFFF
+  BorderColor #5B54E7
+  DiamondBackgroundColor #FFF0E6
+  DiamondBorderColor #FF6200
+  StartColor #001F74
+  EndColor #001F74
+}
+skinparam note {
+  BackgroundColor #FFF0E6
+  BorderColor #FF6200
+}

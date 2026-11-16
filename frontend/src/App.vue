@@ -3,9 +3,11 @@ import { BookOpen } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from './api'
 import logo from './assets/psb-logo-dark.svg'
+import ChatHistory from './components/ChatHistory.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import DocumentList from './components/DocumentList.vue'
 import DocumentViewer from './components/DocumentViewer.vue'
+import { loadChats, saveChats, upsertChat, type SavedChat } from './history'
 import { editionRoles } from './sources'
 import type { ChatMessage, DocumentFocus, DocumentInfo, Health } from './types'
 
@@ -20,6 +22,9 @@ const NARROW = '(max-width: 767px)'
 const health = ref<Health | null>(null)
 const documents = ref<DocumentInfo[]>([])
 const messages = ref<ChatMessage[]>([])
+const chats = ref<SavedChat[]>(loadChats())
+// сохраненный диалог, который сейчас открыт; у нового диалога его еще нет
+const chatId = ref<string | null>(null)
 const loading = ref(false)
 const error = ref('')
 const draft = ref('')
@@ -118,6 +123,7 @@ async function send(text: string) {
       sources: response.sources,
       seconds: (performance.now() - started) / 1000,
     })
+    rememberChat()
     // сразу показываем документ, на который опирается ответ; для вопроса о прошлом это
     // редакция, действовавшая на дату события
     const roles = editionRoles(response.answer, response.sources)
@@ -154,8 +160,29 @@ function onKeydown(event: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', onKeydown))
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
+function rememberChat() {
+  chatId.value ??= crypto.randomUUID()
+  chats.value = upsertChat(chats.value, chatId.value, messages.value)
+  saveChats(chats.value)
+}
+
+function openChat(chat: SavedChat) {
+  if (loading.value) return
+  reset()
+  chatId.value = chat.id
+  messages.value = chat.messages.map((message) => ({ ...message }))
+  listOpen.value = false
+}
+
+function removeChat(id: string) {
+  chats.value = chats.value.filter((chat) => chat.id !== id)
+  saveChats(chats.value)
+  if (chatId.value === id) reset()
+}
+
 function reset() {
   messages.value = []
+  chatId.value = null
   focus.value = null
   error.value = ''
   failed.value = ''
@@ -176,7 +203,7 @@ function reset() {
         @click="listOpen = true"
       >
         <BookOpen :size="16" />
-        База знаний
+        База и история
       </button>
       <div v-if="health" class="flex flex-wrap justify-end gap-1.5 text-xs max-wide:hidden">
         <span class="rounded-full bg-white/12 px-2.5 py-0.5">Документов: {{ health.documents }}</span>
@@ -200,14 +227,23 @@ function reset() {
         class="wide:w-(--list-width) wide:shrink-0 max-wide:fixed max-wide:inset-0 max-wide:z-20"
         :class="listOpen ? 'max-wide:flex' : 'max-wide:hidden'"
       >
-        <DocumentList
-          class="h-full max-wide:w-80 max-wide:max-w-[85vw] max-wide:rounded-none max-wide:border-y-0 max-wide:border-l-0"
-          :documents="documents"
-          :active-id="focus?.docId ?? null"
-          @open="openDocument"
-          @close="listOpen = false"
-        />
-        <button class="flex-1 cursor-default bg-brand-deep/40 wide:hidden" aria-label="Закрыть базу знаний" @click="listOpen = false" />
+        <div class="flex h-full min-h-0 flex-col gap-3 max-wide:w-80 max-wide:max-w-[85vw] max-wide:gap-0 max-wide:bg-surface">
+          <ChatHistory
+            class="max-h-[36%] shrink-0 max-wide:rounded-none max-wide:border-x-0 max-wide:border-t-0"
+            :chats="chats"
+            :active-id="chatId"
+            @open="openChat"
+            @remove="removeChat"
+          />
+          <DocumentList
+            class="min-h-0 flex-1 max-wide:rounded-none max-wide:border-0"
+            :documents="documents"
+            :active-id="focus?.docId ?? null"
+            @open="openDocument"
+            @close="listOpen = false"
+          />
+        </div>
+        <button class="flex-1 cursor-default bg-brand-deep/40 wide:hidden" aria-label="Закрыть панель" @click="listOpen = false" />
       </div>
 
       <div
