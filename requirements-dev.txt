@@ -1,2 +1,2 @@
 -r backend/requirements.txt
-pytest
+pytest==9.2.0

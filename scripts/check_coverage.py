@@ -6,7 +6,7 @@
     python scripts/check_coverage.py
 """
 
-from common import DATA
+from common import KB
 
 from la_pipeline import Assistant
 
@@ -55,7 +55,7 @@ CASES = [
 
 
 def main():
-    bot = Assistant(DATA / "knowledge-base.zip")
+    bot = Assistant(KB)
     missed = []
     for question, needle in CASES:
         units = bot.retrieve([{"role": "user", "content": question}])

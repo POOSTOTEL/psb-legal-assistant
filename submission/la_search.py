@@ -81,19 +81,16 @@ class HybridIndex:
         doc = self.docs[self.chunks[i].doc_id]
         return f"{doc.title}\n{self.texts[i]}"[:EMBED_TEXT_CHARS]
 
-    def build_embeddings(self, client, model: str, api_base: str = "") -> bool:
+    def build_embeddings(self, client, model: str) -> bool:
         inputs = [self.embedding_text(i) for i in range(len(self.chunks))]
-        # База знаний не меняется, поэтому индекс можно посчитать заранее и положить рядом
-        # с модулями: тогда прогон не зависит от того, ответит ли эмбеддер на старте.
-        # В ключе тексты и имя модели без поставщика ("baai/bge-m3" и "bge-m3" - одно и то же).
+        # индекс можно посчитать заранее и положить рядом с модулями; в ключе тексты и имя модели
         key = "\n\x00".join(inputs) + model.lower().rsplit("/", 1)[-1]
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
         name = f"la_index_{digest}.npy"
         here = os.path.dirname(os.path.abspath(__file__))
         tmp_path = os.path.join(tempfile.gettempdir(), name)
         candidates = [os.path.join(here, name), tmp_path]
-        # платформа может назвать ту же модель иначе: тогда пробуем приложенный индекс,
-        # но только если сверка с эмбеддером прошла
+        # имя модели может отличаться: берем приложенный индекс, если сверка прошла
         candidates += sorted(set(glob.glob(os.path.join(here, "la_index_*.npy"))) - set(candidates))
         for position, path in enumerate(candidates):
             if not os.path.isfile(path):
@@ -123,11 +120,7 @@ class HybridIndex:
 
     @staticmethod
     def same_model(client, text: str, stored: np.ndarray, strict: bool = False) -> bool:
-        """Сверяет готовый вектор первого куска с тем, что эмбеддер отдает сейчас.
-
-        Если эмбеддер не ответил, индекс с совпавшим именем оставляем: проверить нечем,
-        а без него поиск хуже. Индекс с чужим именем (strict) без сверки не берем.
-        """
+        """Сверяет готовый вектор с ответом эмбеддера; strict - не брать индекс без сверки."""
         try:
             fresh = normalize_rows(as_matrix(client.embed([text]), 1))[0]
         except Exception as exc:

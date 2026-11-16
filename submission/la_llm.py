@@ -12,15 +12,16 @@ import httpx
 from la_config import Settings
 
 TIMEOUT = 60.0
-SEARCH_TIMEOUT = 15.0    # эмбеддинг запроса и реранкер: поиск работает и без них, ждать долго нельзя
+SEARCH_TIMEOUT = 15.0    # поиск работает и без эмбеддера с реранкером, ждать их долго нельзя
 RETRIES = 3
-CHAT_RETRIES = 5         # без ответа модели вопрос теряется, поэтому генерацию повторяем дольше
+CHAT_RETRIES = 5
 CHAT_ATTEMPTS = 3        # сколько раз переспрашиваем при пустом или оборванном ответе
 MAX_PAUSE = 20
 MAX_LIMIT = 16000
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-MAX_FAILS = 3            # после стольких отказов подряд реранкер ненадолго оставляем в покое
-RERANK_PAUSE_SEC = 20    # и пробуем снова: отключать его до конца прогона слишком дорого
+# после MAX_FAILS отказов подряд реранкер пропускаем RERANK_PAUSE_SEC секунд
+MAX_FAILS = 3
+RERANK_PAUSE_SEC = 20
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 # точка после "п", "ст", "ч", "г", "руб" не конец предложения
@@ -125,8 +126,7 @@ class ApiClient:
             content, truncated = read_choice(result)
             if content and not truncated:
                 return content
-            # Модель тратит часть лимита на рассуждение, поэтому ответ может оборваться
-            # на полуслове или не начаться вовсе. Переспрашиваем с большим лимитом.
+            # рассуждение съедает лимит: переспрашиваем с большим
             if len(content) > len(partial):
                 partial = content
             print(f"[llm] ответ {'оборван' if truncated else 'пуст'} ({len(content)} символов), "

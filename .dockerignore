@@ -10,3 +10,8 @@ tests
 docs
 submission.csv
 **/.env.local
+scripts
+.pytest_cache
+data/eval*.csv
+data/demo_output.csv
+data/questions.csv

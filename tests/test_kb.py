@@ -125,7 +125,7 @@ def test_bad_embeddings_fall_back_to_bm25(assistant):
             return [0.1] * len(texts)
 
     index = HybridIndex(assistant.documents, assistant.chunks)
-    assert index.build_embeddings(Client(), "model", "http://bad") is False
+    assert index.build_embeddings(Client(), "model") is False
     assert index.vectors is None
 
 

@@ -89,7 +89,7 @@ def iter_lines(text: str):
 def decode_name(info: zipfile.ZipInfo) -> str:
     name = info.filename
     if not info.flag_bits & 0x800:
-        # имена в архиве организаторов лежат в utf-8 без флага, zipfile читает их как cp437
+        # utf-8 имя без флага zipfile читает как cp437
         raw = name.encode("cp437", errors="replace")
         for encoding in ("utf-8", "cp866"):
             try:
@@ -271,12 +271,7 @@ def build_chunks(documents: list[Document]) -> list[Chunk]:
 
 
 def outline(doc: Document, max_line: int = 220, max_total: int = 6000) -> str:
-    """Начало каждого пункта большой статьи.
-
-    Поиск по словам часто вытаскивает куски из середины статьи и пропускает
-    основную норму (например, "3. Налогообложение производится по ставке ...").
-    С таким обзором модель видит ее всегда.
-    """
+    """Начало каждого пункта статьи: модель видит основную норму, даже если поиск ее пропустил."""
     lines = []
     total = 0
     for pos, line in iter_lines(doc.text):

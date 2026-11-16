@@ -1,13 +1,9 @@
-// Разбор ответа ассистента: ссылки на пункты, источники под ответом, варианты уточнения.
-
 import { api } from './api'
 import type { DocumentFull, Source, Span } from './types'
 
 export interface AnswerPart {
   text: string
-  // номер пункта, если часть является ссылкой
   clause?: string
-  // где ссылка стоит в тексте ответа
   position?: number
 }
 
@@ -37,7 +33,6 @@ export function loadDocument(id: string): Promise<DocumentFull> {
   return cache.get(id)!
 }
 
-// Делит текст ответа на обычные куски и номера пунктов, по которым можно нажать.
 export function splitAnswer(text: string): AnswerPart[] {
   const parts: AnswerPart[] = []
   let position = 0
@@ -54,7 +49,6 @@ export function splitAnswer(text: string): AnswerPart[] {
   return parts
 }
 
-// Строка документа, с которой начинается пункт с таким номером.
 export function findClause(text: string, clause: string): Span | null {
   const escaped = clause.replace(/\./g, String.raw`\.`)
   const match = new RegExp(String.raw`^[^\w\n]?${escaped}\.?\s.*$`, 'm').exec(text)
@@ -135,7 +129,6 @@ export function clarifyOptions(answer: string, sources: Source[]): ClarifyOption
   return options.length >= 2 ? options : []
 }
 
-// Ответ вместе с названиями документов, редакциями и номерами пунктов.
 export function answerWithSources(answer: string, sources: Source[], clauses: Record<number, string[]>): string {
   const lines = sources
     .filter((s) => s.cited)

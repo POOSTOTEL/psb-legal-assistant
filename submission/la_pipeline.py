@@ -16,34 +16,32 @@ from la_check import ARTICLE_REF_RE, CLAUSE_NO, CLAUSE_REF_RE, NUMBER, unsupport
 from la_dates import date_hints
 from la_kb import (CLAUSE_RE, CONTRACT_NO_RE, POINT_RE, Document, build_chunks, find_clause_spans,
                    iter_lines, load_documents, outline)
-from la_llm import ApiClient
-from la_prompts import (CHECK_SYSTEM_PROMPT, CHECK_USER_TEMPLATE, DATES_TEMPLATE, DIALOG_TEMPLATE,
-                        LINKS_TEMPLATE,
-                        FALLBACK_ANSWER, FIX_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT,
-                        USER_TEMPLATE)
+from la_llm import THINK_RE, ApiClient
+from la_prompts import (DATES_TEMPLATE, DIALOG_TEMPLATE, FALLBACK_ANSWER, FIX_TEMPLATE,
+                        LINKS_TEMPLATE, NO_LLM_ANSWER, SYSTEM_PROMPT, USER_TEMPLATE)
 from la_search import HybridIndex
 from la_terms import expand_query
 from la_text import tokenize
 
-MAX_ANSWER_CHARS = 10_000   # ограничение платформы
+MAX_ANSWER_CHARS = 10_000   # предел длины ответа в submission.csv
 CANDIDATES = 24
 RERANK_TOP = 10
-FULL_DOC_CHARS = 7000       # документы короче отдаем модели целиком
+FULL_DOC_CHARS = 7000
 MAX_OUTLINES = 3
-WHOLE_LAW_CHARS = 22000     # статью такого размера отдаем целиком, если вопрос про нее
-MAX_CHUNKS_PER_DOC = 4      # иначе одна большая статья занимает весь контекст
+WHOLE_LAW_CHARS = 22000
+MAX_CHUNKS_PER_DOC = 4
 MAX_PINNED = 4
-FAMILY_OVERFLOW = 1.25      # допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
-INDEX_BUDGET_SEC = 180      # если эмбеддинги не посчитались за это время, работаем на BM25
+# допсоглашение или вторую редакцию не отрезаем из-за пары сотен символов
+FAMILY_OVERFLOW = 1.25
+# если эмбеддинги не посчитались за это время, работаем на BM25
+INDEX_BUDGET_SEC = 180
 SNIPPET_CHARS = 400
-VOTE_TEMPERATURES = (0.5, 0.8)   # дополнительные ответы для сравнения с основным
-VOTE_MIN_SEC = 120               # когда времени прогона осталось меньше, отвечаем один раз
-VOTE_WAIT_SEC = 20               # сколько ждем дополнительные ответы после основного
+VOTE_TEMPERATURES = (0.5, 0.8)
+VOTE_MIN_SEC = 120
+VOTE_WAIT_SEC = 20
 
 TURN_RE = re.compile(r"^\s*(Пользователь|Ассистент|User|Assistant)\s*:\s*",
                      re.IGNORECASE | re.MULTILINE)
-FRAGMENTS_RE = re.compile(r"\**ФРАГМЕНТЫ\**\s*:", re.IGNORECASE)
-REWRITE_RE = re.compile(r"\s*ВЕРДИКТ\s*:\s*ИСПРАВИТЬ\s*\n(.+)", re.IGNORECASE | re.DOTALL)
 TAG_RE = re.compile(r"</?\s*(?:база_знаний|диалог|вопрос|черновик_ответа|справка_о_датах|"
                     r"связи_документов)\s*>",
                     re.IGNORECASE)
@@ -58,7 +56,6 @@ FRAGMENT_LINE_RE = re.compile(
     r"\(?\**(?:использованн\w+\s+)?фрагмент\w*\**\s*:\s*\**((?:\d+[\s,и]*)+|нет)\.?\)?"
     r"|^\W*фрагмент\w*\s+((?:\d+[\s,и]*)+)\.?\s*$",
     re.IGNORECASE | re.MULTILINE)
-THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 FACT_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -124,7 +121,7 @@ def parse_dialog(text: str) -> list[dict]:
 
 
 def tidy(text: str) -> str:
-    """Убирает разметку: судье и интерфейсу нужен обычный текст."""
+    """Убирает markdown-разметку и переносы строк."""
     return " ".join(MARKUP_RE.sub("", text).split())
 
 
@@ -146,13 +143,7 @@ def is_refusal(text: str) -> bool:
 
 
 def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
-    """Номер ответа, который лучше всего согласуется с остальными.
-
-    Модель иногда ошибается случайно: отказывает, хотя ответ есть, отвечает "да" вместо
-    "нет" или называет другое число. Такой вариант проигрывает согласованным.
-    flaws - сколько ссылок и чисел каждого ответа не подтверждено контекстом.
-    При равенстве остается первый ответ, новый текст здесь не появляется.
-    """
+    """Индекс ответа, согласованного с большинством; при равенстве первый."""
     if len(texts) < 2:
         return 0
     refusals = [is_refusal(text) for text in texts]
@@ -171,21 +162,13 @@ def pick_answer(texts: list[str], flaws: list[int] | None = None) -> int:
 
 
 def ungrounded(text: str, reference: str, known: set) -> int:
-    """Сколько ссылок и чисел ответа не найдено в контексте и вопросе.
-
-    Число может быть законным результатом расчета, поэтому ответ за это не бракуется:
-    счет нужен только чтобы выбрать из нескольких вариантов более подтвержденный.
-    """
+    """Число ссылок и чисел ответа, которых нет в контексте и вопросе."""
     numbers = {fact for fact in answer_facts(text) if len(fact) > 1}
     return 10 * len(unsupported_refs(text, reference)) + len(numbers - known)
 
 
 def document_links(documents) -> str:
-    """Строки писем, записок и допсоглашений, которые ссылаются на пункт другого документа.
-
-    Модель часто отвечает по пункту регламента или договора и не замечает, что письмо его
-    дополняет, а допсоглашение меняет. Такие связи показываем ей отдельным блоком.
-    """
+    """Строки писем и допсоглашений со ссылкой на пункт другого документа."""
     links = []
     for doc in documents:
         lines = [line for _, line in iter_lines(doc.safe_text())]
@@ -276,7 +259,7 @@ class Assistant:
         if hasattr(self.client, "deadline"):
             self.client.deadline = min(budget_end, total_deadline or budget_end)
         try:
-            self.index.build_embeddings(self.client, self.s.emb_model, self.s.api_base)
+            self.index.build_embeddings(self.client, self.s.emb_model)
         finally:
             if hasattr(self.client, "deadline"):
                 self.client.deadline = total_deadline
@@ -448,8 +431,6 @@ class Assistant:
         reference = "\n".join([context, history, question])
         try:
             raw = self.generate(prompt, len(units), reference)
-            if self.s.self_check:
-                raw = self.self_check(context, dialog, question, raw)
         except Exception as exc:
             print(f"[assistant] ошибка генерации: {exc}", file=sys.stderr)
             return Result(FALLBACK_ANSWER, "error", self.sources(units, [], ""), timings)
@@ -518,22 +499,6 @@ class Assistant:
             print(f"[assistant] не удалось переписать ответ: {exc}", file=sys.stderr)
             return "", []
         return split_answer(raw, units_count)
-
-    def self_check(self, context: str, dialog: str, question: str, draft: str) -> str:
-        """Второй вызов модели: она либо подтверждает черновик, либо переписывает его."""
-        try:
-            verdict = self.client.chat([
-                {"role": "system", "content": CHECK_SYSTEM_PROMPT},
-                {"role": "user", "content": CHECK_USER_TEMPLATE.format(
-                    context=context, dialog=dialog, question=question, draft=draft)},
-            ])
-        except Exception as exc:
-            print(f"[assistant] самопроверка не выполнена: {exc}", file=sys.stderr)
-            return draft
-        match = REWRITE_RE.match(verdict)
-        if match and match.group(1).strip():
-            return match.group(1).strip()
-        return draft
 
     def clause_spans(self, cited_units, answer: str, answer_tokens: set) -> dict:
         """Строки с пунктами, названными в ответе, по каждому процитированному документу."""

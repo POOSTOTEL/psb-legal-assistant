@@ -1,10 +1,6 @@
 @import "tailwindcss";
 
-/*
-  Цвета взяты из официального набора логотипов ПСБ для экранов:
-  тёмно-синий фон и текст, фиолетовый и оранжевый из фирменного знака.
-  Шрифт по брендбуку - Gilroy, там же назван запасной - Verdana.
-*/
+/* Цвета из фирменного набора ПСБ. Gilroy берется, если установлен в системе, иначе Verdana. */
 @theme {
   --color-brand: #001f74;
   --color-brand-deep: #000f3c;
@@ -17,7 +13,6 @@
   --color-accent: #5b54e7;
   --color-accent-soft: #ecebfd;
   --color-action: #ff6200;
-  --color-action-soft: #fff0e6;
   --color-ok: #1d7a4f;
   --color-ok-soft: #e3f4ea;
   --color-warn: #9a5b00;
@@ -46,9 +41,7 @@
     @apply cursor-pointer;
   }
 
-  h1,
   h2,
-  h3,
   h4 {
     @apply font-semibold;
   }

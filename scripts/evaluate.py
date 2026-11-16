@@ -1,16 +1,13 @@
-"""Локальная оценка по схеме из регламента: наш ответ против baseline, судит LLM.
+"""Оценка на своем наборе вопросов (data/eval.csv).
 
-Baseline - стартер организаторов (docs/sample_submission), его ответы считаются один раз
-и лежат в data/eval_baseline.csv. Судья сравнивает ответы дважды, меняя их местами.
+Ответы сравниваются со стартовым решением (docs/sample_submission): модель-судья
+видит эталон и два ответа, сравнение идет дважды с перестановкой.
 Score = 0.7 * MatchRate + 0.3 * WinRate, выдуманный факт обнуляет вопрос.
 
     python scripts/evaluate.py
     python scripts/evaluate.py --no-judge
     python scripts/evaluate.py --ids e05 e17
-    python scripts/evaluate.py --tag v3      отчет в dist/eval_report_v3.csv
-
-Судит та же модель, что отвечает, и видит она только эталон. Цифры годятся, чтобы
-сравнивать версии между собой, но не как прогноз лидерборда.
+    python scripts/evaluate.py --tag hybrid    отчет в dist/eval_report_hybrid.csv
 """
 
 import argparse

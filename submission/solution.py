@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from la_config import env, load_settings
+from la_kb import decode_text
 from la_llm import ApiClient
 from la_pipeline import Assistant, one_line, parse_dialog
 from la_prompts import FALLBACK_ANSWER
@@ -16,10 +17,10 @@ from la_prompts import FALLBACK_ANSWER
 KB_NAMES = ("knowledge-base.zip", "kb.zip", "knowledge_base.zip")
 HARD_STOP_SEC = 60
 WATCHDOG_SEC = 45        # через столько после жесткой остановки процесс завершается сам
-PACE_AFTER = 8           # после стольких ответов начинаем оценивать, хватит ли времени
-PACE_RESERVE = 0.85      # на оставшиеся вопросы закладываем не весь остаток времени
-RETRY_ROUNDS = 2         # сколько раз возвращаемся к вопросам, оставшимся без ответа
-RETRY_MIN_SEC = 60       # и только если до срока осталось не меньше этого
+PACE_AFTER = 8           # после стольких ответов оцениваем, хватит ли времени
+PACE_RESERVE = 0.85
+RETRY_ROUNDS = 2
+RETRY_MIN_SEC = 60
 OUTPUT = "submission.csv"
 
 
@@ -34,19 +35,9 @@ def find_file(*names):
     raise FileNotFoundError(f"не найден файл: {', '.join(names)}")
 
 
-def read_text(path) -> str:
-    raw = Path(path).read_bytes()
-    for encoding in ("utf-8-sig", "cp1251"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            pass
-    return raw.decode("utf-8", errors="replace")
-
-
 def load_questions(path):
     csv.field_size_limit(10 ** 9)   # диалог может быть длиннее стандартного предела поля
-    text = read_text(path)
+    text = decode_text(Path(path).read_bytes())
     header = text.split("\n", 1)[0]
     delimiter = ";" if ";" in header and "," not in header else ","
     reader = csv.reader(text.splitlines(keepends=True), delimiter=delimiter)
@@ -128,7 +119,7 @@ def main():
             position, answer = future.result()
             answers[position] = answer
             if done >= PACE_AFTER:
-                # если в прежнем темпе не успеваем, отвечаем по одному разу вместо трех
+                # в прежнем темпе не успеваем: дальше один ответ модели на вопрос
                 need = (len(questions) - done) * (time.time() - answering) / done
                 hurry = need > (deadline - time.time()) * PACE_RESERVE
                 if hurry and not assistant.hurry:
@@ -138,9 +129,8 @@ def main():
                 write_submission(questions, answers)
                 print(f"обработано {done}/{len(questions)}, {time.time() - started:.0f} с", flush=True)
 
-    # Сервис модели иногда на минуту перестает отвечать, и вопросы этой минуты остаются
-    # без ответа. Пока есть время, спрашиваем их еще раз.
-    for attempt in range(RETRY_ROUNDS):
+    # вопросы, оставшиеся без ответа из-за сбоя сервиса, спрашиваем еще раз
+    for _ in range(RETRY_ROUNDS):
         missed = [i for i, answer in enumerate(answers) if answer == FALLBACK_ANSWER]
         if not missed or time.time() > deadline - RETRY_MIN_SEC:
             break
@@ -155,7 +145,7 @@ def main():
     print(f"без ответа: {fallbacks}, сбоев реранкера: {client.failures['rerank']}, "
           f"сбоев эмбеддинга запроса: {client.failures['query_embedding']}, "
           f"векторный поиск: {'да' if assistant.embeddings_ready else 'нет'}", flush=True)
-    print(f"submission.csv готов: {len(questions)} ответов", flush=True)
+    print(f"{OUTPUT} готов: {len(questions)} ответов", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,11 @@
 """Сверка ссылок в ответе с контекстом без LLM.
 
-Проверяются только ссылки: номера пунктов, статей, договоров и даты. Суммы и сроки
-не проверяются: в законах они часто записаны словами ("от трехсот тысяч рублей"),
-а на вопрос "сколько это в рублях" модель обязана посчитать число, которого нет в тексте.
+Суммы и сроки не проверяются: модель вправе их вычислять.
 """
 
 import re
 
+from la_dates import month_number
 from la_kb import CONTRACT_NO_RE
 
 NUMBER = r"\d+(?:\.\d+)?"
@@ -21,16 +20,6 @@ ARTICLE_REF_RE = re.compile(
     r"(?:ст\.|стать\w*)\s*((?:" + NUMBER + r"(?:\s*(?:,|и)\s*)?)+)", re.IGNORECASE)
 DATE_RE = re.compile(r"\b\d{2}\.\d{2}\.\d{4}\b")
 TEXT_DATE_RE = re.compile(r"(\d{1,2})\s+([а-я]+)\s+(\d{4})")
-MONTHS = ["январ", "феврал", "март", "апрел", "ма", "июн",
-          "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
-
-
-def month_number(word: str):
-    for number, prefix in enumerate(MONTHS, 1):
-        if word.startswith(prefix) and len(word) <= len(prefix) + 2:
-            return number
-    return None
-
 
 def numeric_dates(text: str) -> set[str]:
     """Даты из текста в виде 12.02.2024, в том числе записанные как "12 февраля 2024"."""

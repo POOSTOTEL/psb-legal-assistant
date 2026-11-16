@@ -1,17 +1,13 @@
-"""Проверка ответов на вопросы-ловушки без судьи.
-
-Для каждого вопроса записано, что обязано быть в ответе и чего в нем быть не должно.
-Проверка грубая (по подстрокам), зато бесплатная в части судьи и одинаковая от прогона
-к прогону: по ней видно, не сломала ли правка то, что уже работало.
+"""Проверка ответов по подстрокам: что обязано быть в ответе и чего быть не должно.
 
     python scripts/check_answers.py            # один прогон
-    python scripts/check_answers.py --runs 3   # три прогона, чтобы увидеть нестабильные ответы
+    python scripts/check_answers.py --runs 3   # три прогона, видно нестабильные ответы
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 
-from common import DATA
+from common import KB
 
 from la_pipeline import Assistant
 
@@ -124,7 +120,7 @@ def main():
     parser.add_argument("--runs", type=int, default=1)
     args = parser.parse_args()
 
-    bot = Assistant(DATA / "knowledge-base.zip")
+    bot = Assistant(KB)
 
     def ask(case):
         result = bot.answer([{"role": "user", "content": case[0]}])
