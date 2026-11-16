@@ -42,6 +42,12 @@ docker compose up --build
 `LA_USE_RERANKER=0`. Поиск тогда работает по словам. Остальные переменные описаны
 в `.env.example`. Ключей в репозитории нет, `.env` в `.gitignore`.
 
+## Видео
+
+Запись работы интерфейса: [docs/demo/ui_demo.mkv](docs/demo/ui_demo.mkv). На записи ответы
+со ссылками и подсветкой пунктов, редакции, история диалогов и вид на узком экране. GitHub
+не проигрывает mkv в браузере, файл нужно скачать (кнопка "Download raw file").
+
 ## Порядок проверки
 
 1. `docker compose up --build`, открыть http://localhost:8000.
