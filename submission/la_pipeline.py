@@ -433,7 +433,8 @@ class Assistant:
         # дата события обычно в последней реплике, реже в предыдущих; реплики ассистента
         # не смотрим: в них даты из документов, а не события
         asked = " ".join(m["content"] for m in reversed(messages) if m["role"] == "user")
-        hints = date_hints(TAG_RE.sub("", asked), [unit.doc for unit in units if unit.whole])
+        hints = date_hints(TAG_RE.sub("", asked), [unit.doc for unit in units if unit.whole],
+                           found=[unit.doc for unit in units if unit.found])
         dates = DATES_TEMPLATE.format(hints=hints) if hints else ""
         links = document_links([unit.doc for unit in units if unit.whole])
         if links:

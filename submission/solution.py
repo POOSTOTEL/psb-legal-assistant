@@ -18,6 +18,8 @@ HARD_STOP_SEC = 60
 WATCHDOG_SEC = 45        # через столько после жесткой остановки процесс завершается сам
 PACE_AFTER = 8           # после стольких ответов начинаем оценивать, хватит ли времени
 PACE_RESERVE = 0.85      # на оставшиеся вопросы закладываем не весь остаток времени
+RETRY_ROUNDS = 2         # сколько раз возвращаемся к вопросам, оставшимся без ответа
+RETRY_MIN_SEC = 60       # и только если до срока осталось не меньше этого
 OUTPUT = "submission.csv"
 
 
@@ -135,6 +137,18 @@ def main():
             if done % 10 == 0 or done == len(questions):
                 write_submission(questions, answers)
                 print(f"обработано {done}/{len(questions)}, {time.time() - started:.0f} с", flush=True)
+
+    # Сервис модели иногда на минуту перестает отвечать, и вопросы этой минуты остаются
+    # без ответа. Пока есть время, спрашиваем их еще раз.
+    for attempt in range(RETRY_ROUNDS):
+        missed = [i for i, answer in enumerate(answers) if answer == FALLBACK_ANSWER]
+        if not missed or time.time() > deadline - RETRY_MIN_SEC:
+            break
+        print(f"без ответа осталось {len(missed)}, повторяю", flush=True)
+        with ThreadPoolExecutor(max_workers=settings.max_workers) as pool:
+            for position, answer in pool.map(lambda i: work(i, questions[i][1]), missed):
+                answers[position] = answer
+        write_submission(questions, answers)
 
     watchdog.cancel()
     fallbacks = sum(answer == FALLBACK_ANSWER for answer in answers)

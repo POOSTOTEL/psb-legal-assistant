@@ -378,3 +378,30 @@ def test_ungrounded_counts_numbers_missing_in_context():
     assert ungrounded("Срок оплаты - 30 календарных дней (п. 4.2).", context, known) == 0
     assert ungrounded("Срок оплаты - 45 календарных дней (п. 4.2).", context, known) == 1
     assert ungrounded("Срок оплаты - 30 дней (п. 9.9).", context, known) >= 10
+
+
+def test_impossible_dates_are_reported(assistant):
+    from la_dates import date_hints, impossible_dates, question_periods
+
+    assert impossible_dates("подписали 122 ноября 2024 года") == ["122 ноября 2024"]
+    assert impossible_dates("подписали 29 февраля 2025 года") == ["29 февраля 2025"]
+    assert impossible_dates("подписали 29 февраля 2024 года, 31.04.2025 и 15.13.2024") == ["31.04.2025", "15.13.2024"]
+    assert impossible_dates("штраф 100 рублей 2024 и 15 сентября 2024 года") == []
+    # несуществующая дата не превращается ни в "22 ноября", ни в "февраль 2025"
+    assert question_periods("Спецификацию подписали 122 ноября 2024 года") == []
+    assert question_periods("Спецификацию подписали 29 февраля 2025 года") == []
+    company = [doc for doc in assistant.documents if not doc.is_law]
+    hints = date_hints("Спецификацию подписали 122 ноября 2024 года. Куда везти товар?", company)
+    assert "нет в календаре" in hints and "позже" not in hints
+
+
+def test_date_before_contract_is_reported(assistant):
+    from la_dates import date_hints, signed_date
+
+    company = [doc for doc in assistant.documents if not doc.is_law]
+    contract = next(doc for doc in company if doc.title.startswith("Договор поставки П-17"))
+    assert signed_date(contract.text).isoformat() == "2024-02-12"
+    hints = date_hints("Спецификацию подписали 12 ноября 2000 года.", company, found=[contract])
+    assert "раньше даты заключения документа" in hints and "12.02.2024" in hints
+    later = date_hints("Спецификацию подписали 15 сентября 2024 года.", company, found=[contract])
+    assert "раньше даты заключения" not in later

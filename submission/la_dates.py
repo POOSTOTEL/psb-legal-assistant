@@ -15,9 +15,14 @@ MONTHS = ["январ", "феврал", "март", "апрел", "ма", "ию�
           "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
 QUARTERS = {"1": 1, "2": 2, "3": 3, "4": 4, "i": 1, "ii": 2, "iii": 3, "iv": 4,
             "перв": 1, "втор": 2, "трет": 3, "четв": 4}
-NUMERIC = r"(\d{1,2})\.(\d{2})\.(\d{4})"
-WORDY = r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})"
+NUMERIC = r"(?<![\d.])(\d{1,2})\.(\d{2})\.(\d{4})"
+WORDY = r"(?<!\d)(\d{1,2})\s+([а-яё]+)\s+(\d{4})"
 DAY = NUMERIC + "|" + WORDY
+# то же, но число дня любое: так находятся "122 ноября 2024" и "31.02.2025"
+ANY_DAY_RE = re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,2})\.(\d{4})(?!\d)|"
+                        r"(?<!\d)(\d{1,3})\s+([а-яё]+)\s+(\d{4})", re.IGNORECASE)
+# шапка договора: "г. Москва - 12 февраля 2024 г."
+SIGNED_RE = re.compile(r"^г\.\s*\S+\s+\S\s+(?:" + DAY + ")", re.IGNORECASE)
 
 # слова, после которых в документе стоит дата начала или прекращения действия
 BOUNDARY_RE = re.compile(
@@ -80,9 +85,35 @@ def document_boundaries(text: str) -> list[tuple[date, str]]:
     return found
 
 
+def impossible_dates(text: str) -> list[str]:
+    """Даты, которых нет в календаре: "122 ноября 2024 года", "29 февраля 2025"."""
+    found = []
+    for match in ANY_DAY_RE.finditer(text):
+        day, month, year, wordy_day, word, wordy_year = match.groups()
+        if word:
+            day, month, year = wordy_day, month_number(word), wordy_year
+            if month is None:
+                continue   # "100 рублей 2024" - не дата
+        day, month, year = int(day), int(month), int(year)
+        if not 1 <= month <= 12 or not 1 <= day <= calendar.monthrange(year, month)[1]:
+            found.append(match.group(0))
+    return found
+
+
+def signed_date(text: str):
+    """Дата заключения договора из его шапки."""
+    for line in text.split("\n")[:5]:
+        match = SIGNED_RE.match(line.strip())
+        if match:
+            return make_day(match.groups())
+    return None
+
+
 def question_periods(text: str) -> list[tuple[str, date, date]]:
     """Даты события из вопроса: день, месяц, квартал или год, каждый как отрезок времени."""
     text = CONTRACT_NO_RE.sub(" ", text)      # год в номере договора не дата события
+    for wrong in impossible_dates(text):
+        text = text.replace(wrong, " ")       # из "29 февраля 2025" нельзя брать "февраль 2025"
     periods = []
 
     def cut(match):
@@ -138,16 +169,19 @@ def relation(start: date, end: date, boundary: date) -> str:
     return f"период включает {stamp}: часть его раньше этой даты, часть позже"
 
 
-def date_hints(question: str, documents) -> str:
+def date_hints(question: str, documents, found=()) -> str:
     """Справка для модели или пустая строка, если в вопросе нет даты события."""
     periods = question_periods(question)
-    if not periods:
-        return ""
-    lines = []
+    lines = [f'- в вопросе названа дата "{wrong}", которой нет в календаре'
+             for wrong in impossible_dates(CONTRACT_NO_RE.sub(" ", question))]
     for label, start, end in periods:
         for doc in documents:
             if doc.is_law:
                 continue   # законы даны в одной редакции, выбирать не из чего
+            signed = signed_date(doc.text) if doc.title.lower().startswith("договор") else None
+            if signed and end < signed and doc in found:
+                lines.append(f'- дата "{label}" раньше даты заключения документа "{doc.title}" '
+                             f'({signed.strftime("%d.%m.%Y")}): в это время его еще не было')
             for boundary, line in document_boundaries(doc.safe_text()):
                 lines.append(f'- дата "{label}" {relation(start, end, boundary)}; '
                              f'документ "{doc.title}": "{line}"')
